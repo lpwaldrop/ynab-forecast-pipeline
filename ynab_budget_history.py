@@ -1,4 +1,5 @@
 import csv
+import slqite3
 import datetime
 import random
 import keyring
@@ -28,6 +29,8 @@ ANNUAL_GOAL_CADENCE = 13
 # Output files
 SCRIPT_FOLDER = Path(__file__).resolve().parent
 OUTPUT_FOLDER = SCRIPT_FOLDER.joinpath("outputs")
+
+# Remove these constants
 HISTORY_FILENAME = f"ynab_budget_history_{MONTHS_TO_FETCH}m.csv"
 SUMMARY_FILENAME = f"ynab_category_summary_{MONTHS_TO_FETCH}m.csv"
 CHART_FILENAME = f"ynab_category_summary_{MONTHS_TO_FETCH}m.html"
@@ -35,6 +38,9 @@ BACKTEST_FILENAME = "ynab_backtest_3m.csv"
 FORECAST_FILENAME = "ynab_forecast_3m.csv"
 SIMULATION_FILENAME = "ynab_montecarlo_3m.csv"
 SNAPSHOTS_FILENAME = "ynab_forecast_snapshots.csv"
+
+# Replace output file constants with a database
+DB_FILENAME = "ynab_forecast.db"
 
 # Helpers
 def get_cutoff_month(months_back=MONTHS_TO_FETCH):
