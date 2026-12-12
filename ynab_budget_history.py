@@ -1,3 +1,4 @@
+import argparse
 import csv
 import slqite3
 import datetime
@@ -17,6 +18,7 @@ TUNING_RECENT_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
 TUNING_CADENCE_OPTIONS = (False, True)
 SPIKE_THRESHOLD = 1.25
 TARGET_BAND_PCT = 10
+TARGET_BAND_COVERAGE = 0.80
 SIMULATION_RUNS = 2000
 SIMULATION_SEED = 42
 EXCLUDED_CATEGORIES = []
@@ -43,14 +45,21 @@ SNAPSHOTS_FILENAME = "ynab_forecast_snapshots.csv"
 DB_FILENAME = "ynab_forecast.db"
 
 # Helpers
-def get_cutoff_month(months_back=MONTHS_TO_FETCH):
-    today = datetime.date.today()
-
-    # Subtract months using a 0-based month index so year boundaries wrap cleanly
-    cutoff_month_index = today.year * 12 + (today.month - 1) - months_back
-    year, month_zero_based = divmod(cutoff_month_index, 12)
+def shift_month(month_date, months_delta):
+    """Return the 1st of the month shifted by months_delta months."""
+    # Shift months using a 0-based month index so year boundaries wrap cleanly
+    month_index = month_date.year * 12 + (month_date.month - 1) + months_delta
+    year, month_zero_based = divmod(month_index, 12)
     # YNAB identifies every budget month by the 1st of that month (YYYY-MM-01)
     return datetime.date(year, month_zero_based + 1, 1)
+
+def get_cutoff_month(months_back=MONTHS_TO_FETCH, reference_date=None):
+    today = reference_date or datetime.date.today()
+    return shift_month(today.replace(day=1), -months_back)
+
+def parse_month_arg(month_str):
+    """Parse a YYYY-MM string into the 1st day of that month."""
+    return datetime.datetime.strptime(month_str, "%Y-%m").date().replace(day=1)
 
 def milliunits_to_currency(value):
     # YNAB stores money in milliunits (1000 = $1.00)
@@ -205,13 +214,13 @@ def simulate_3m_spend(rows_by_category, runs=SIMULATION_RUNS, seed=SIMULATION_SE
     return total_summary, category_risks
 
 # Pipeline
-def export_budget_history():
+def export_budget_history(cutoff_month=None):
     token = keyring.get_password("ynab", "api_token")
     if not token:
         raise ValueError("No YNAB token found in Credential Manager (service='ynab', username='api_token').")
     plan_id = "last-used"
 
-    cutoff_month = get_cutoff_month()
+    cutoff_month = cutoff_month or get_cutoff_month()
     current_month = datetime.date.today().replace(day=1)
     configuration = ynab.Configuration(access_token=token)
 
@@ -424,15 +433,15 @@ def backtest_last_3_months(rows_by_category):
             f"{RECENT_MONTHS}m Avg: ${avg_miss_recent:.2f} | Model: ${avg_miss_model:.2f} (Median: ${median_miss_model:.2f})"
         )
 
-def forecast_next_3_months(rows_by_category):
+def forecast_next_3_months(rows_by_category, run_date=None, recent_weight=None, split_by_goal_cadence=None):
     # Apply the same projection formula to all 18 months to forecast the next 3 months
-    run_date = datetime.date.today().isoformat()
+    run_date = run_date or datetime.date.today().isoformat()
 
     total_monthly = 0.0
     total_3m = 0.0
     forecasts = []
     for (category_group, category_name), category_rows in rows_by_category.items():
-        monthly_spend = project_monthly_spend(category_rows)
+        monthly_spend = project_monthly_spend(category_rows, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence)
         if monthly_spend == 0:
             continue
         total_monthly += monthly_spend
@@ -511,14 +520,39 @@ def get_latest_month_spend(rows_by_category):
     actual_monthly_spend = round(monthly_totals[last_history_month], 2)
     return last_history_month, actual_monthly_spend
 
-def save_forecast_snapshot(forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend):
-    """Upsert one summary snapshot row per completed history month for future forecast audits."""
+def load_forecast_snapshots():
+    """Load existing forecast snapshot rows keyed by last_history_month."""
     path = OUTPUT_FOLDER.joinpath(SNAPSHOTS_FILENAME)
+    snapshots_by_month = {}
+    if path.exists():
+        with path.open("r", newline="", encoding="utf-8") as csv_file:
+            for existing_row in csv.DictReader(csv_file):
+                if existing_row.get("last_history_month"):
+                    snapshots_by_month[existing_row["last_history_month"]] = existing_row
+    return snapshots_by_month
+
+def get_snapshot_settings(snapshot_row=None):
+    """Return (split_by_goal_cadence, recent_weight) from a snapshot row or default config."""
+    if snapshot_row:
+        raw_split = snapshot_row["split_by_goal_cadence"]
+        split_val = raw_split if isinstance(raw_split, bool) else str(raw_split).strip().lower() == "true"
+        return split_val, float(snapshot_row["recent_weight"])
+    return bool(SPLIT_BY_GOAL_CADENCE), float(RECENT_WEIGHT)
+
+def save_forecast_snapshot(
+    forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
+    split_by_goal_cadence=None, recent_weight=None,
+):
+    """Upsert one summary snapshot row per completed history month for future forecast audits."""
+    active_split = bool(SPLIT_BY_GOAL_CADENCE if split_by_goal_cadence is None else split_by_goal_cadence)
+    active_weight = float(RECENT_WEIGHT if recent_weight is None else recent_weight)
 
     snapshot = {
         "last_history_month": last_history_month,
         "run_date": forecast_summary["run_date"],
         "actual_monthly_spend": actual_monthly_spend,
+        "split_by_goal_cadence": active_split,
+        "recent_weight": active_weight,
         "projected_monthly": forecast_summary["projected_monthly"],
         "projected_next_3m": forecast_summary["projected_next_3m"],
         "monte_carlo_runs": monte_carlo_summary["runs"],
@@ -528,21 +562,60 @@ def save_forecast_snapshot(forecast_summary, monte_carlo_summary, last_history_m
         "monte_carlo_mean_3m": monte_carlo_summary["mean"],
     }
 
-    snapshots_by_month = {}
-    if path.exists():
-        with path.open("r", newline="", encoding="utf-8") as csv_file:
-            for existing_row in csv.DictReader(csv_file):
-                if existing_row.get("last_history_month"):
-                    snapshots_by_month[existing_row["last_history_month"]] = existing_row
-
+    snapshots_by_month = load_forecast_snapshots()
     snapshots_by_month[last_history_month] = snapshot
     ordered_snapshots = [snapshots_by_month[month] for month in sorted(snapshots_by_month)]
     write_csv(SNAPSHOTS_FILENAME, ordered_snapshots)
-    print(f"\nSaved forecast snapshot ({last_history_month}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
+    print(f"\nSaved forecast snapshot ({last_history_month}, split={active_split}, weight={active_weight}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
+    return ordered_snapshots
+
+def run_forecast_snapshot_step(rows_by_category, prior_snapshots, run_date=None):
+    """Audit prior snapshots, adjust weights if triggered, forecast 3m, and save the snapshot."""
+    last_history_month, actual_monthly_spend = get_latest_month_spend(rows_by_category)
+    active_split, active_weight = get_snapshot_settings(prior_snapshots[-1] if prior_snapshots else None)
+
+    snapshots_for_audit = list(prior_snapshots) + [
+        {"last_history_month": last_history_month, "actual_monthly_spend": actual_monthly_spend}
+    ]
+    audit_summary = audit_forecast_snapshots(snapshots_for_audit)
+    if audit_summary and "windows_evaluated" in audit_summary:
+        tuning = tune_forecast_settings(rows_by_category, audit_summary, current_split=active_split, current_weight=active_weight)
+        if tuning and tuning["tuning_triggered"] and tuning["total_miss_improvement"] > 0:
+            active_split = tuning["best"]["split_by_goal_cadence"]
+            active_weight = tuning["best"]["recent_weight"]
+
+    forecast_summary = forecast_next_3_months(
+        rows_by_category, run_date=run_date, recent_weight=active_weight, split_by_goal_cadence=active_split
+    )
+    monte_carlo_summary = monte_carlo_forecast(rows_by_category)
+    return save_forecast_snapshot(
+        forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
+        split_by_goal_cadence=active_split, recent_weight=active_weight,
+    )
+
+def backfill_forecast_snapshots(history_rows, start_month):
+    """Rebuild monthly forecast snapshots from start_month through the latest closed month."""
+    OUTPUT_FOLDER.joinpath(SNAPSHOTS_FILENAME).unlink(missing_ok=True)
+
+    end_month = parse_month_arg(max(row["month"][:7] for row in history_rows))
+    ordered_snapshots = []
+    target_month = start_month
+
+    while target_month <= end_month:
+        target_month_key = target_month.strftime("%Y-%m")
+        as_of_month = shift_month(target_month, 1)
+        window_start_str = shift_month(as_of_month, -MONTHS_TO_FETCH).isoformat()
+        as_of_str = as_of_month.isoformat()
+        window_rows = [row for row in history_rows if window_start_str <= row["month"] < as_of_str]
+        rows_by_category = group_by_category(window_rows)
+        if window_rows and get_latest_month_spend(rows_by_category)[0] == target_month_key:
+            ordered_snapshots = run_forecast_snapshot_step(rows_by_category, ordered_snapshots, run_date=as_of_str)
+        target_month = shift_month(target_month, 1)
+
     return ordered_snapshots
 
 def audit_forecast_snapshots(ordered_snapshots):
-    """Score each closed month against up to 3 prior snapshots and print latest + overall results."""
+    """Score closed months against prior snapshots and evaluate matured 3-month windows."""
     months_evaluated = len(ordered_snapshots) - 1
     if months_evaluated < 1:
         print("\nSnapshot audit -> waiting for next closed month to compare (1 snapshot saved)")
@@ -557,42 +630,28 @@ def audit_forecast_snapshots(ordered_snapshots):
     latest_month_comparisons = []
 
     for month_index in range(1, len(ordered_snapshots)):
-        current_snapshot = ordered_snapshots[month_index]
-        actual_monthly_spend = float(current_snapshot["actual_monthly_spend"])
+        actual_monthly_spend = float(ordered_snapshots[month_index]["actual_monthly_spend"])
 
         # Each snapshot forecasts the next 3 months, so only up to 3 prior rows cover this month
         for prior_snapshot in ordered_snapshots[:month_index][-3:]:
             model_miss = round(actual_monthly_spend - float(prior_snapshot["projected_monthly"]), 2)
             # Divide 3-month Monte Carlo median by 3 to compare on a monthly scale
             monte_carlo_miss = round(actual_monthly_spend - (float(prior_snapshot["monte_carlo_p50_3m"]) / 3.0), 2)
-
             cumulative_comparisons += 1
             total_model_miss += abs(model_miss)
             total_monte_carlo_miss += abs(monte_carlo_miss)
             total_model_bias += model_miss
             if abs(model_miss) < abs(monte_carlo_miss):
                 model_wins += 1
-
             if month_index == months_evaluated:
                 latest_month_comparisons.append(
                     f"{prior_snapshot['last_history_month']} (${model_miss:+.2f} vs Monte Carlo ${monte_carlo_miss:+.2f})"
                 )
 
-    latest_snapshot = ordered_snapshots[-1]
-    print(
-        f"Snapshot audit ({latest_snapshot['last_history_month']} actual ${float(latest_snapshot['actual_monthly_spend']):.2f}) -> "
-        f"vs prior: {', '.join(latest_month_comparisons)}"
-    )
-
     avg_model_miss = round(total_model_miss / cumulative_comparisons, 2)
     avg_monte_carlo_miss = round(total_monte_carlo_miss / cumulative_comparisons, 2)
     avg_model_bias = round(total_model_bias / cumulative_comparisons, 2)
-    print(
-        f"Snapshot audit overall ({cumulative_comparisons} total comparisons across {months_evaluated} months) -> "
-        f"Avg miss Model: ${avg_model_miss:.2f}/mo | Monte Carlo P50: ${avg_monte_carlo_miss:.2f}/mo | "
-        f"Bias: ${avg_model_bias:+.2f}/mo | Model wins: {model_wins}/{cumulative_comparisons}"
-    )
-    return {
+    summary = {
         "months_evaluated": months_evaluated,
         "total_comparisons": cumulative_comparisons,
         "avg_model_miss": avg_model_miss,
@@ -600,6 +659,51 @@ def audit_forecast_snapshots(ordered_snapshots):
         "avg_model_bias": avg_model_bias,
         "model_wins": model_wins,
     }
+
+    latest_snapshot = ordered_snapshots[-1]
+    print(
+        f"Snapshot audit ({latest_snapshot['last_history_month']} actual ${float(latest_snapshot['actual_monthly_spend']):.2f}) -> "
+        f"vs prior: {', '.join(latest_month_comparisons)}\n"
+        f"Snapshot audit overall ({cumulative_comparisons} total comparisons across {months_evaluated} months) -> "
+        f"Avg miss Model: ${avg_model_miss:.2f}/mo | Monte Carlo P50: ${avg_monte_carlo_miss:.2f}/mo | "
+        f"Bias: ${avg_model_bias:+.2f}/mo | Model wins: {model_wins}/{cumulative_comparisons}"
+    )
+
+    windows_evaluated = len(ordered_snapshots) - 3
+    if windows_evaluated < 1:
+        return summary
+
+    miss_3m_model = miss_3m_mc = bias_3m_model = 0.0
+    wins_3m = band_hits = 0
+    for idx in range(windows_evaluated):
+        snap = ordered_snapshots[idx]
+        actual_3m = sum(float(row["actual_monthly_spend"]) for row in ordered_snapshots[idx + 1 : idx + 4])
+        mod_3m = float(snap["projected_next_3m"])
+        mc_p50 = float(snap["monte_carlo_p50_3m"])
+        miss_3m_model += abs(actual_3m - mod_3m)
+        miss_3m_mc += abs(actual_3m - mc_p50)
+        bias_3m_model += actual_3m - mod_3m
+        if abs(actual_3m - mod_3m) < abs(actual_3m - mc_p50):
+            wins_3m += 1
+        if float(snap["monte_carlo_p10_3m"]) <= actual_3m <= float(snap["monte_carlo_p90_3m"]):
+            band_hits += 1
+
+    summary.update({
+        "windows_evaluated": windows_evaluated,
+        "avg_model_miss_3m": round(miss_3m_model / windows_evaluated, 2),
+        "avg_monte_carlo_miss_3m": round(miss_3m_mc / windows_evaluated, 2),
+        "avg_model_bias_3m": round(bias_3m_model / windows_evaluated, 2),
+        "model_wins_3m": wins_3m,
+        "band_hits_3m": band_hits,
+        "band_hit_rate": round(band_hits / windows_evaluated, 4),
+    })
+    print(
+        f"Matured 3m audit ({windows_evaluated} quarters) -> "
+        f"Avg miss Model: ${summary['avg_model_miss_3m']:,.2f}/3m | Monte Carlo P50: ${summary['avg_monte_carlo_miss_3m']:,.2f}/3m | "
+        f"Bias: ${summary['avg_model_bias_3m']:+,.2f}/3m | Model wins: {wins_3m}/{windows_evaluated} | "
+        f"P10-P90 hits: {band_hits}/{windows_evaluated} ({summary['band_hit_rate'] * 100:.0f}%)"
+    )
+    return summary
 
 def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cadence, recent_weight):
     """Score one (split_by_goal_cadence, recent_weight) setting across rolling 3-month windows."""
@@ -642,8 +746,8 @@ def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cade
         "median_category_miss": round(median_category_miss_sum / periods_tested, 2),
     }
 
-def tune_forecast_settings(rows_by_category, audit_summary):
-    """Compare parameter candidates across rolling 3m windows against current config and snapshot audit."""
+def tune_forecast_settings(rows_by_category, audit_summary, current_split=None, current_weight=None):
+    """Compare parameter candidates across rolling 3m windows against active config and snapshot audit."""
     max_months = max(len(rows) for rows in rows_by_category.values())
     if max_months < 12:
         print("Forecast tuning -> need at least 12 months of history to evaluate parameter candidates")
@@ -652,7 +756,9 @@ def tune_forecast_settings(rows_by_category, audit_summary):
     last_valid_train_months = max_months - 3
     train_windows = list(range(9, last_valid_train_months + 1, 3))
 
-    current_settings = (bool(SPLIT_BY_GOAL_CADENCE), float(RECENT_WEIGHT))
+    active_split = bool(SPLIT_BY_GOAL_CADENCE if current_split is None else current_split)
+    active_weight = float(RECENT_WEIGHT if current_weight is None else current_weight)
+    current_settings = (active_split, active_weight)
     setting_combinations = []
     for split_by_cadence in TUNING_CADENCE_OPTIONS:
         for recent_weight in TUNING_RECENT_WEIGHTS:
@@ -683,17 +789,17 @@ def tune_forecast_settings(rows_by_category, audit_summary):
     category_miss_improvement = round(baseline["avg_category_miss"] - lowest_miss_settings["avg_category_miss"], 2)
 
     tuning_triggered = None
-    if audit_summary is not None:
-        tuning_triggered = audit_summary["avg_model_miss"] > audit_summary["avg_monte_carlo_miss"]
-        trigger_status = (
-            f"triggered (snapshot Model ${audit_summary['avg_model_miss']:.2f}/mo > "
-            f"Monte Carlo ${audit_summary['avg_monte_carlo_miss']:.2f}/mo)"
-            if tuning_triggered
-            else f"not triggered (snapshot Model ${audit_summary['avg_model_miss']:.2f}/mo <= "
-            f"Monte Carlo ${audit_summary['avg_monte_carlo_miss']:.2f}/mo)"
+    if audit_summary and "windows_evaluated" in audit_summary:
+        miss_triggered = audit_summary["avg_model_miss_3m"] > audit_summary["avg_monte_carlo_miss_3m"]
+        band_triggered = audit_summary["band_hit_rate"] < TARGET_BAND_COVERAGE
+        tuning_triggered = miss_triggered or band_triggered
+        trigger_detail = (
+            f"3m Model ${audit_summary['avg_model_miss_3m']:,.2f} vs MC ${audit_summary['avg_monte_carlo_miss_3m']:,.2f}, "
+            f"P10-P90 {audit_summary['band_hit_rate'] * 100:.0f}%"
         )
+        trigger_status = f"triggered ({trigger_detail})" if tuning_triggered else f"not triggered ({trigger_detail})"
     else:
-        trigger_status = "pending next closed snapshot"
+        trigger_status = "pending 3 closed months"
 
     print(
         f"\nForecast tuning ({trigger_status}):\n"
@@ -717,21 +823,41 @@ def tune_forecast_settings(rows_by_category, audit_summary):
         "candidates": scored_combinations,
     }
 
-if __name__ == "__main__":
-    history_rows = export_budget_history()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="YNAB budget history, forecasting, and snapshot auditing pipeline.")
+    parser.add_argument(
+        "--backfill-snapshots", type=parse_month_arg, metavar="YYYY-MM",
+        help="Rebuild forecast snapshots starting from YYYY-MM through the latest closed month.",
+    )
+    return parser.parse_args(argv)
+
+def main(argv=None):
+    args = parse_args(argv)
+    cutoff_month = shift_month(args.backfill_snapshots, -(MONTHS_TO_FETCH - 1)) if args.backfill_snapshots else None
+    history_rows = export_budget_history(cutoff_month=cutoff_month)
     if not history_rows:
         print("No completed budget history rows found.")
         raise SystemExit
-    rows_by_category = group_by_category(history_rows)
-    category_summaries = summarize_categories(rows_by_category)
-    plot_category_summary(category_summaries)
-    backtest_last_3_months(rows_by_category)
-    forecast_summary = forecast_next_3_months(rows_by_category)
-    walk_forward_validate_3m(rows_by_category)
-    monte_carlo_summary = monte_carlo_forecast(rows_by_category)
-    last_history_month, actual_monthly_spend = get_latest_month_spend(rows_by_category)
-    ordered_snapshots = save_forecast_snapshot(
-        forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend
-    )
+
+    if args.backfill_snapshots:
+        ordered_snapshots = backfill_forecast_snapshots(history_rows, args.backfill_snapshots)
+        latest_cutoff = get_cutoff_month().isoformat()
+        tune_rows = group_by_category([row for row in history_rows if row["month"] >= latest_cutoff])
+    else:
+        rows_by_category = group_by_category(history_rows)
+        category_summaries = summarize_categories(rows_by_category)
+        plot_category_summary(category_summaries)
+        backtest_last_3_months(rows_by_category)
+        walk_forward_validate_3m(rows_by_category)
+        last_history_month, _ = get_latest_month_spend(rows_by_category)
+        existing_snapshots = load_forecast_snapshots()
+        prior_snapshots = [existing_snapshots[m] for m in sorted(existing_snapshots) if m < last_history_month]
+        ordered_snapshots = run_forecast_snapshot_step(rows_by_category, prior_snapshots)
+        tune_rows = rows_by_category
+
     audit_summary = audit_forecast_snapshots(ordered_snapshots)
-    tune_forecast_settings(rows_by_category, audit_summary)
+    active_split, active_weight = get_snapshot_settings(ordered_snapshots[-1])
+    tune_forecast_settings(tune_rows, audit_summary, current_split=active_split, current_weight=active_weight)
+
+if __name__ == "__main__":
+    main()
