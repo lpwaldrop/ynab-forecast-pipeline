@@ -1,17 +1,24 @@
 import csv
+import datetime
 import random
+import pytest
 import ynab_budget_history
 from ynab_budget_history import (
     MONTHS_TO_FETCH,
     SNAPSHOTS_FILENAME,
     audit_forecast_snapshots,
     avg_category_misses,
+    backfill_forecast_snapshots,
     compare_3m_projections,
+    get_cutoff_month,
     get_latest_month_spend,
     get_monthly_target,
     milliunits_to_currency,
+    parse_args,
     project_monthly_spend,
+    run_forecast_snapshot_step,
     save_forecast_snapshot,
+    shift_month,
     simulate_3m_spend,
     tune_forecast_settings,
 )
@@ -178,10 +185,10 @@ def test_audit_forecast_snapshots_single_and_multi_month():
     assert audit_forecast_snapshots(single_snapshot) is None
 
     ordered_snapshots = [
-        {"last_history_month": "2026-10", "actual_monthly_spend": "1000.0", "projected_monthly": "1100.0", "monte_carlo_p50_3m": "3000.0"},
-        {"last_history_month": "2026-11", "actual_monthly_spend": "800.0", "projected_monthly": "1200.0", "monte_carlo_p50_3m": "3300.0"},
-        {"last_history_month": "2026-12", "actual_monthly_spend": "1900.0", "projected_monthly": "1300.0", "monte_carlo_p50_3m": "3600.0"},
-        {"last_history_month": "2027-01", "actual_monthly_spend": 1800.0, "projected_monthly": 1350.0, "monte_carlo_p50_3m": 3900.0},
+        {"last_history_month": "2026-10", "actual_monthly_spend": "1000.0", "projected_monthly": "1100.0", "projected_next_3m": "3300.0", "monte_carlo_p10_3m": "2700.0", "monte_carlo_p50_3m": "3000.0", "monte_carlo_p90_3m": "3300.0"},
+        {"last_history_month": "2026-11", "actual_monthly_spend": "800.0", "projected_monthly": "1200.0", "projected_next_3m": "3600.0", "monte_carlo_p10_3m": "2900.0", "monte_carlo_p50_3m": "3300.0", "monte_carlo_p90_3m": "3700.0"},
+        {"last_history_month": "2026-12", "actual_monthly_spend": "1900.0", "projected_monthly": "1300.0", "projected_next_3m": "3900.0", "monte_carlo_p10_3m": "3100.0", "monte_carlo_p50_3m": "3600.0", "monte_carlo_p90_3m": "4100.0"},
+        {"last_history_month": "2027-01", "actual_monthly_spend": 1800.0, "projected_monthly": 1350.0, "projected_next_3m": 4050.0, "monte_carlo_p10_3m": 3400.0, "monte_carlo_p50_3m": 3900.0, "monte_carlo_p90_3m": 4400.0},
     ]
 
     summary = audit_forecast_snapshots(ordered_snapshots)
@@ -193,6 +200,13 @@ def test_audit_forecast_snapshots_single_and_multi_month():
         "avg_monte_carlo_miss": 666.67,
         "avg_model_bias": 500.0,
         "model_wins": 5,
+        "windows_evaluated": 1,
+        "avg_model_miss_3m": 1200.0,
+        "avg_monte_carlo_miss_3m": 1500.0,
+        "avg_model_bias_3m": 1200.0,
+        "model_wins_3m": 1,
+        "band_hits_3m": 0,
+        "band_hit_rate": 0.0,
     }
 
 
@@ -243,12 +257,10 @@ def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger(mon
     monkeypatch.setattr(ynab_budget_history, "RECENT_WEIGHT", 0.5)
 
     triggered_audit = {
-        "months_evaluated": 1,
-        "total_comparisons": 1,
-        "avg_model_miss": 450.0,
-        "avg_monte_carlo_miss": 300.0,
-        "avg_model_bias": 450.0,
-        "model_wins": 0,
+        "windows_evaluated": 1,
+        "avg_model_miss_3m": 1350.0,
+        "avg_monte_carlo_miss_3m": 900.0,
+        "band_hit_rate": 1.0,
     }
     tuning_result = tune_forecast_settings(rows_by_category, triggered_audit)
 
@@ -262,15 +274,128 @@ def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger(mon
     assert tuning_result["total_miss_improvement"] > 0
     assert tuning_result["candidates"][0] == tuning_result["best"]
 
-    # When Model beats/matches Monte Carlo in live snapshots, tuning is not triggered
+    # When Model beats/matches Monte Carlo and P10-P90 coverage holds, tuning is not triggered
     healthy_audit = {
-        "months_evaluated": 1,
-        "total_comparisons": 1,
-        "avg_model_miss": 200.0,
-        "avg_monte_carlo_miss": 300.0,
-        "avg_model_bias": -50.0,
-        "model_wins": 1,
+        "windows_evaluated": 1,
+        "avg_model_miss_3m": 600.0,
+        "avg_monte_carlo_miss_3m": 900.0,
+        "band_hit_rate": 1.0,
     }
     healthy_result = tune_forecast_settings(rows_by_category, healthy_audit)
     assert healthy_result["tuning_triggered"] is False
     assert tune_forecast_settings(rows_by_category, None)["tuning_triggered"] is None
+
+
+def test_shift_month_and_get_cutoff_month():
+    assert shift_month(datetime.date(2025, 11, 1), -18) == datetime.date(2024, 5, 1)
+    assert shift_month(datetime.date(2026, 1, 1), -1) == datetime.date(2025, 12, 1)
+    assert shift_month(datetime.date(2025, 12, 1), 1) == datetime.date(2026, 1, 1)
+    assert get_cutoff_month(months_back=18, reference_date=datetime.date(2025, 11, 15)) == datetime.date(2024, 5, 1)
+
+
+def test_backfill_forecast_snapshots_rebuilds_from_start_month(tmp_path, monkeypatch):
+    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+
+    # Build 14 months (2024-11 through 2025-12) so 2025-10 has 12m history and 2025-12 has 14m
+    history_rows = []
+    current = datetime.date(2024, 11, 1)
+    for idx in range(14):
+        history_rows.append(
+            {
+                "month": current.isoformat(),
+                "category_group": "Bills",
+                "category_name": "Internet",
+                "goal_cadence": 1,
+                "activity": -100.0 if idx < 6 else -200.0,
+            }
+        )
+        history_rows.append(
+            {
+                "month": current.isoformat(),
+                "category_group": "Non-Monthly",
+                "category_name": "Insurance",
+                "goal_cadence": 13,
+                "activity": -120.0 if idx % 3 == 0 else 0.0,
+            }
+        )
+        current = shift_month(current, 1)
+
+    # Any existing snapshot file should be overwritten cleanly as of start_month
+    stale_forecast = {"run_date": "2026-01-14", "projected_monthly": 999.0, "projected_next_3m": 2997.0}
+    stale_mc = {"runs": 2000, "p10": 2500.0, "p50": 2900.0, "p90": 3300.0, "mean": 2910.0}
+    save_forecast_snapshot(stale_forecast, stale_mc, "2025-12", 200.0)
+    save_forecast_snapshot(stale_forecast, stale_mc, "2026-10", 200.0)
+
+    ordered = backfill_forecast_snapshots(history_rows, start_month=datetime.date(2025, 10, 1))
+
+    assert [row["last_history_month"] for row in ordered] == ["2025-10", "2025-11", "2025-12"]
+    assert [row["run_date"] for row in ordered] == ["2025-11-01", "2025-12-01", "2026-01-01"]
+
+    # Check 2025-10 snapshot math: idx=11 has Internet=$200, Insurance=$0; Insurance 12m avg = 4 * 120 / 12 = $40
+    assert ordered[0]["split_by_goal_cadence"] == "True"
+    assert float(ordered[0]["recent_weight"]) == 0.0
+    assert float(ordered[0]["actual_monthly_spend"]) == 200.0
+    assert float(ordered[0]["projected_monthly"]) == 240.0
+    assert float(ordered[0]["projected_next_3m"]) == 720.0
+    # 2025-11 (idx=12) adds Insurance=$120 -> actual $320, 13m Insurance avg = 5 * 120 / 13 = $46.15
+    assert float(ordered[1]["actual_monthly_spend"]) == 320.0
+    assert float(ordered[1]["projected_monthly"]) == 246.15
+
+
+def test_audit_matured_3m_snapshots():
+    too_few = [
+        {"last_history_month": "2026-01", "actual_monthly_spend": "1000.0", "projected_monthly": "1000.0", "projected_next_3m": "3000.0", "monte_carlo_p10_3m": "2700.0", "monte_carlo_p50_3m": "3000.0", "monte_carlo_p90_3m": "3300.0"},
+        {"last_history_month": "2026-02", "actual_monthly_spend": "1000.0", "projected_monthly": "1000.0", "projected_next_3m": "3000.0", "monte_carlo_p10_3m": "2700.0", "monte_carlo_p50_3m": "3000.0", "monte_carlo_p90_3m": "3300.0"},
+        {"last_history_month": "2026-03", "actual_monthly_spend": "1000.0", "projected_monthly": "1000.0", "projected_next_3m": "3000.0", "monte_carlo_p10_3m": "2700.0", "monte_carlo_p50_3m": "3000.0", "monte_carlo_p90_3m": "3300.0"},
+    ]
+    assert "windows_evaluated" not in audit_forecast_snapshots(too_few)
+
+    snapshots = too_few + [
+        # Completes 2026-01 window: actual 3m = 1000 + 1000 + 1500 = 3500 (miss 500 vs mod 3000 & mc 3000, outside P90 3300)
+        {"last_history_month": "2026-04", "actual_monthly_spend": "1500.0", "projected_monthly": "1066.67", "projected_next_3m": "3200.0", "monte_carlo_p10_3m": "2900.0", "monte_carlo_p50_3m": "3200.0", "monte_carlo_p90_3m": "3500.0"},
+        # Completes 2026-02 window: actual 3m = 1000 + 1500 + 800 = 3300 (miss 300 vs mod 3000 & mc 3000, inside P90 3300)
+        {"last_history_month": "2026-05", "actual_monthly_spend": "800.0", "projected_monthly": "1066.67", "projected_next_3m": "3200.0", "monte_carlo_p10_3m": "2900.0", "monte_carlo_p50_3m": "3200.0", "monte_carlo_p90_3m": "3500.0"},
+    ]
+    summary = audit_forecast_snapshots(snapshots)
+    assert summary["windows_evaluated"] == 2
+    assert summary["avg_model_miss_3m"] == 400.0
+    assert summary["avg_monte_carlo_miss_3m"] == 400.0
+    assert summary["avg_model_bias_3m"] == 400.0
+    assert summary["model_wins_3m"] == 0
+    assert summary["band_hits_3m"] == 1
+    assert summary["band_hit_rate"] == 0.5
+
+
+def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, monkeypatch):
+    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(ynab_budget_history, "SPLIT_BY_GOAL_CADENCE", True)
+    monkeypatch.setattr(ynab_budget_history, "RECENT_WEIGHT", 0.0)
+
+    # Step up non-monthly category from $100 to $300 in the recent 6m so recent_weight=1.0 beats 0.0
+    rows_by_category = {
+        ("Non-Monthly", "Projects"): make_rows([-100.0] * 12 + [-300.0] * 6, goal_cadence=13)
+    }
+
+    # Fewer than 3 prior snapshots -> no matured 3m window yet, keep defaults (True, 0.0)
+    two_prior = [
+        {"last_history_month": "2026-01", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
+        {"last_history_month": "2026-02", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
+    ]
+    ordered_early = run_forecast_snapshot_step(rows_by_category, two_prior, run_date="2026-07-01")
+    assert float(ordered_early[-1]["recent_weight"]) == 0.0
+
+    # With 3 prior snapshots and actuals way above P90, 2026-01 matures, triggers tuning, and adapts weight
+    three_prior = two_prior + [
+        {"last_history_month": "2026-03", "actual_monthly_spend": "300.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
+    ]
+    ordered_adapted = run_forecast_snapshot_step(rows_by_category, three_prior, run_date="2026-07-01")
+    assert float(ordered_adapted[-1]["recent_weight"]) > 0.0
+    assert float(ordered_adapted[-1]["projected_monthly"]) == 300.0
+
+
+def test_parse_args_backfill_validation():
+    assert parse_args([]).backfill_snapshots is None
+    assert parse_args(["--backfill-snapshots", "2025-10"]).backfill_snapshots == datetime.date(2025, 10, 1)
+
+    with pytest.raises(SystemExit):
+        parse_args(["--backfill-snapshots", "2025-13"])

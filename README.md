@@ -22,6 +22,12 @@ Then run the pipeline:
 python ynab_budget_history.py
 ```
 
+Or rebuild monthly snapshots from an earlier closed month (e.g., `2025-10`) through the latest closed month:
+
+```powershell
+python ynab_budget_history.py --backfill-snapshots 2025-10
+```
+
 Run the unit tests:
 
 ```powershell
@@ -60,7 +66,7 @@ Forecast tuning (pending next closed snapshot):
 - `ynab_backtest_3m.csv` — Category-level 3-month backtest results
 - `ynab_forecast_3m.csv` — Timestamped forward 3-month spend forecast
 - `ynab_montecarlo_3m.csv` — 2,000-run bootstrap Monte Carlo simulation showing P10/P50/P90 3-month spend and upside risk per category
-- `ynab_forecast_snapshots.csv` — One row per closed history month (`last_history_month`, marking the end of the 18-month lookback) logging that month's `actual_monthly_spend` alongside the next-3-month forecast and Monte Carlo P10/P50/P90 bands (`monte_carlo_*`) for immediate monthly auditing
+- `ynab_forecast_snapshots.csv` — One row per closed history month (`last_history_month`, marking the end of the 18-month lookback) logging that month's `actual_monthly_spend`, active `(split_by_goal_cadence, recent_weight)` settings, next-3-month forecast, and Monte Carlo P10/P50/P90 bands (`monte_carlo_*`) for immediate and matured 3-month auditing
 
 ## Methodology & Key Findings
 
@@ -68,4 +74,4 @@ Forecast tuning (pending next closed snapshot):
 - **Domain-aware cleaning:** Filtering out hidden/retired categories, income inflows (`Internal Master Category`), `Credit Card Payments` (to avoid double-counting), and `Savings Goals` reduced mean backtest error by ~63%.
 - **Simple cadence-hybrid model:** Rolling walk-forward validation across 3 seasons showed that using the full history for annual/irregular categories and the recent 6-month average for monthly goals (`goal_cadence == 1`) outperformed a pure 6-month average across every season.
 - **Monte Carlo risk bands:** Bootstrap resampling (2,000 simulated 3-month futures) quantifies P10/P50/P90 total spend ranges and ranks categories by upside variance (`P90 - P50`).
-- **Snapshot auditing & parameter tuning:** `audit_forecast_snapshots()` grades each newly closed month against up to 3 prior snapshots (comparing `Model` vs. `Monte Carlo P50 / 3.0`), and `tune_forecast_settings()` scores `(SPLIT_BY_GOAL_CADENCE, RECENT_WEIGHT)` combinations across rolling 3-month windows (`score_tuning_combination()`) to identify lower-miss settings.
+- **Snapshot auditing & closed-loop parameter tuning:** `audit_forecast_snapshots()` grades each newly closed month against up to 3 prior snapshots and evaluates matured 3-month windows (`projected_next_3m` and `P10–P90` hit rate). Once at least one 3-month window has matured, `run_forecast_snapshot_step()` triggers `tune_forecast_settings()` when Model misses Monte Carlo P50 or `P10–P90` coverage drops below 80%, automatically applying the lowest-miss `(SPLIT_BY_GOAL_CADENCE, RECENT_WEIGHT)` settings before forecasting.
