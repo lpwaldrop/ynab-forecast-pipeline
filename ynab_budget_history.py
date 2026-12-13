@@ -125,6 +125,12 @@ def write_db(table_name, rows, conflict_column):
         conn.executemany(sql, rows)
     conn.close()
 
+def delete_db(table_name):
+    conn = get_db_connection()
+    with conn:
+        conn.execute(f"DELETE FROM {table_name}")
+    conn.close()
+
 def get_monthly_target(goal_target, goal_cadence):
     if goal_target:
         if goal_cadence == MONTHLY_GOAL_CADENCE:
@@ -613,7 +619,6 @@ def save_forecast_snapshot(
     snapshots_by_month = load_forecast_snapshots()
     snapshots_by_month[last_history_month] = snapshot
     ordered_snapshots = [snapshots_by_month[month] for month in sorted(snapshots_by_month)]
-    conn = get_db_conection()
     write_csv(SNAPSHOTS_FILENAME, ordered_snapshots)
     write_db("forecast_snapshots", [snapshot], "last_history_month")
     print(f"\nSaved forecast snapshot ({last_history_month}, split={active_split}, weight={active_weight}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
@@ -646,6 +651,7 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, run_date=None)
 def backfill_forecast_snapshots(history_rows, start_month):
     """Rebuild monthly forecast snapshots from start_month through the latest closed month."""
     OUTPUT_FOLDER.joinpath(SNAPSHOTS_FILENAME).unlink(missing_ok=True)
+    delete_db("forecast_snapshots")
 
     end_month = parse_month_arg(max(row["month"][:7] for row in history_rows))
     ordered_snapshots = []
