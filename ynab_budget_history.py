@@ -1,6 +1,6 @@
 import argparse
 import csv
-import slqite3
+import sqlite3
 import datetime
 import random
 import keyring
@@ -67,6 +67,37 @@ def milliunits_to_currency(value):
         return None
     return round(value / 1000.0, 2)
 
+def get_db_connection():
+    OUTPUT_FOLDER.mkdir(exist_ok=True)
+    path = OUTPUT_FOLDER.joinpath(DB_FILENAME)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    init_db(conn)
+    return conn
+
+def init_db(conn):
+    """Create database tables if they do not exist."""
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS forecast_snapshots (
+                last_history_month TEXT PRIMARY KEY,
+                run_date TEXT NOT NULL,
+                actual_monthly_spend REAL NOT NULL,
+                split_by_goal_cadence INTEGER NOT NULL,
+                recent_weight REAL NOT NULL,
+                projected_monthly REAL NOT NULL,
+                projected_next_3m REAL NOT NULL,
+                monte_carlo_runs INTEGER NOT NULL,
+                monte_carlo_p10_3m REAL NOT NULL,
+                monte_carlo_p50_3m REAL NOT NULL,
+                monte_carlo_p90_3m REAL NOT NULL,
+                monte_carlo_mean_3m REAL NOT NULL
+            )
+            """
+        )
+
+# Replace write_csv with write_db later 
 def write_csv(filename, rows):
     if not rows:
         return
@@ -76,6 +107,23 @@ def write_csv(filename, rows):
         writer = csv.DictWriter(csv_file, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
+
+def write_db(table_name, rows, conflict_column):
+    if not rows:
+        return
+    columns = list(rows[0].keys())
+    col_list = ", ".join(columns)
+    placeholders = ", ".join(f":{col}" for col in columns)
+    updates = ", ".join(f"{col} = excluded.{col}" for col in columns if col != conflict_column)
+    sql = f"""
+        INSERT INTO {table_name} ({col_list})
+        VALUES ({placeholders})
+        ON CONFLICT({conflict_column}) DO UPDATE SET {updates}
+    """
+    conn = get_db_connection()
+    with conn:
+        conn.executemany(sql, rows)
+    conn.close()
 
 def get_monthly_target(goal_target, goal_cadence):
     if goal_target:
@@ -535,7 +583,7 @@ def get_snapshot_settings(snapshot_row=None):
     """Return (split_by_goal_cadence, recent_weight) from a snapshot row or default config."""
     if snapshot_row:
         raw_split = snapshot_row["split_by_goal_cadence"]
-        split_val = raw_split if isinstance(raw_split, bool) else str(raw_split).strip().lower() == "true"
+        split_val = raw_split if isinstance(raw_split, bool) else str(raw_split).strip().lower() in ("true", "1")
         return split_val, float(snapshot_row["recent_weight"])
     return bool(SPLIT_BY_GOAL_CADENCE), float(RECENT_WEIGHT)
 
@@ -565,7 +613,9 @@ def save_forecast_snapshot(
     snapshots_by_month = load_forecast_snapshots()
     snapshots_by_month[last_history_month] = snapshot
     ordered_snapshots = [snapshots_by_month[month] for month in sorted(snapshots_by_month)]
+    conn = get_db_conection()
     write_csv(SNAPSHOTS_FILENAME, ordered_snapshots)
+    write_db("forecast_snapshots", [snapshot], "last_history_month")
     print(f"\nSaved forecast snapshot ({last_history_month}, split={active_split}, weight={active_weight}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
     return ordered_snapshots
 
