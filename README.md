@@ -168,14 +168,22 @@ Forecast tuning (pending next closed snapshot):
 - [x] Retired `plotly`, `plot_category_summary()`, `summarize_categories()`, `get_monthly_target()`, `backtest_last_3_months()`, `walk_forward_validate_3m()`, `write_csv()`, and all legacy CSV/HTML exports.
 - [x] Returned per-category 3-month projections (`categories`) from `forecast_next_3_months()` in memory for downstream allocation.
 
-### Next: Rolling 3-Month Budget Allocator
+### Next: Cadence Audit & Annual Target Reset
+
+Audit category spending patterns and automate the start-of-year target reset (independent of monthly rolling assignments; annual Dec 1 targets support the year-end sweep into retirement/HSA):
+
+- [ ] Preserve `category_id` and current-month `goal_target` / `goal_target_date` / `goal_cadence` / `goal_type` from the single `get_plan_by_id("last-used")` response.
+- [ ] Build a read-only cadence audit for the completed calendar year showing current cadence, `goal_target_date`, active months (out of 12), min/avg/max monthly spend, peak ratio (`max / avg`), and old vs. proposed target (flagging `$0`-spend categories and loan-paired `DEBT` categories).
+- [ ] Review audit results to refine cadence classifications (e.g., seasonal utilities → Annual, steady ongoing expenses → Monthly) and finalize the monthly reset window.
+- [ ] Add an opt-in YNAB apply step using `CategoriesApi.update_category()` (`PATCH /v1/plans/{plan_id}/categories/{category_id}`) with a dry-run preview by default.
+
+### Follow-Up: Rolling 3-Month Budget Allocator
 
 Use the per-category 3-month projection to fund a rolling 3-month balance target inside the current YNAB budget month:
 
-- [ ] Preserve `category_id` and current-month `balance` / `budgeted` / `activity` / `to_be_budgeted` from the single `get_plan_by_id("last-used")` response.
-- [ ] Build a pure allocation planner (`rollover = balance - budgeted - activity`, `new_budgeted = projected_next_3m - rollover`) with two passes: trim overfunded monthly categories first (top-up only for annual `goal_cadence == 13`), then fund negative balances and top up in YNAB display order from *Ready to Assign* (leaving surplus in *Ready to Assign*).
+- [ ] Carry current-month `balance`, `budgeted`, `activity`, `to_be_budgeted`, and YNAB display order from `get_plan_by_id("last-used")`.
+- [ ] Build a pure allocation planner (`rollover = balance - budgeted - activity`, `new_budgeted = projected_next_3m - rollover`) with two passes: trim overfunded monthly categories first (top-up only for annual `goal_cadence == 13`), then cover negative balances and top up in YNAB display order from *Ready to Assign* (leaving surplus in *Ready to Assign*).
 - [ ] Add an opt-in YNAB apply step using `CategoriesApi.update_month_category()` (`PATCH /v1/plans/{plan_id}/months/{month}/categories/{category_id}`) with a dry-run preview by default.
-- [ ] Investigate which annual (`goal_cadence == 13`) categories have regular monthly activity and could move to monthly goals.
 
 ### Forecast Accuracy & Optional Extensions
 
