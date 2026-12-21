@@ -1,9 +1,11 @@
 import csv
 import datetime
 import random
+import sqlite3
 import pytest
 import ynab_budget_history
 from ynab_budget_history import (
+    DB_FILENAME,
     MONTHS_TO_FETCH,
     SNAPSHOTS_FILENAME,
     audit_forecast_snapshots,
@@ -13,11 +15,13 @@ from ynab_budget_history import (
     get_cutoff_month,
     get_latest_month_spend,
     get_monthly_target,
+    load_model_settings,
     milliunits_to_currency,
     parse_args,
     project_monthly_spend,
     run_forecast_snapshot_step,
     save_forecast_snapshot,
+    save_model_settings,
     shift_month,
     simulate_3m_spend,
     tune_forecast_settings,
@@ -55,11 +59,11 @@ def test_project_monthly_spend_weights_and_hybrid():
     annual_rows = make_rows(activities, goal_cadence=13)
     monthly_rows = make_rows(activities, goal_cadence=1)
 
-    assert project_monthly_spend(annual_rows, recent_weight=0.0) == 150.0
-    assert project_monthly_spend(annual_rows, recent_weight=1.0) == 200.0
+    assert project_monthly_spend(annual_rows, recent_weight=0.0, split_by_goal_cadence=False) == 150.0
+    assert project_monthly_spend(annual_rows, recent_weight=1.0, split_by_goal_cadence=False) == 200.0
     # Hybrid mode uses 6m average for monthly goals (cadence 1) and full average for annual (cadence 13)
-    assert project_monthly_spend(annual_rows) == 150.0
-    assert project_monthly_spend(monthly_rows) == 200.0
+    assert project_monthly_spend(annual_rows, recent_weight=0.0, split_by_goal_cadence=True) == 150.0
+    assert project_monthly_spend(monthly_rows, recent_weight=0.0, split_by_goal_cadence=True) == 200.0
     # Explicit split_by_goal_cadence overrides allow tuning combinations without mutating globals
     assert project_monthly_spend(annual_rows, recent_weight=0.5, split_by_goal_cadence=True) == 175.0
     assert project_monthly_spend(monthly_rows, recent_weight=0.5, split_by_goal_cadence=True) == 200.0
@@ -70,7 +74,7 @@ def test_compare_3m_projections_and_avg_misses():
     rows_by_category = {
         ("Bills", "Internet"): make_rows([-100.0] * 6 + [-200.0] * 3, goal_cadence=13)
     }
-    results, test_window_dates = compare_3m_projections(rows_by_category)
+    results, test_window_dates = compare_3m_projections(rows_by_category, recent_weight=0.0, split_by_goal_cadence=True)
 
     assert test_window_dates == "2026-07 to 2026-09"
     assert len(results) == 1
@@ -138,11 +142,11 @@ def test_synthetic_budget_pipeline_end_to_end():
             for i, month_str in enumerate(months)
         ]
 
-    backtest_results, _ = compare_3m_projections(rows_by_category)
+    backtest_results, _ = compare_3m_projections(rows_by_category, recent_weight=0.0, split_by_goal_cadence=True)
     avg_long, avg_recent, avg_model, median_model = avg_category_misses(backtest_results)
     assert (avg_long, avg_recent, avg_model, median_model) == (59.11, 63.77, 60.06, 17.57)
 
-    total_3m = sum(round(project_monthly_spend(rows) * 3, 2) for rows in rows_by_category.values())
+    total_3m = sum(round(project_monthly_spend(rows, recent_weight=0.0, split_by_goal_cadence=True) * 3, 2) for rows in rows_by_category.values())
     assert total_3m == 9408.18
 
     total_summary, _ = simulate_3m_spend(rows_by_category)
@@ -176,6 +180,20 @@ def test_save_forecast_snapshot_creates_appends_and_upserts(tmp_path, monkeypatc
     assert rows[1]["actual_monthly_spend"] == "3050.0"
     assert rows[1]["projected_monthly"] == "3150.0"
     assert rows[1]["monte_carlo_p50_3m"] == "9100.0"
+
+    conn = sqlite3.connect(tmp_path / DB_FILENAME)
+    conn.row_factory = sqlite3.Row
+    db_rows = conn.execute("SELECT * FROM forecast_snapshots ORDER BY last_history_month").fetchall()
+    conn.close()
+
+    assert [row["last_history_month"] for row in db_rows] == ["2026-09", "2026-10"]
+    assert db_rows[0]["run_date"] == "2026-10-15"
+    assert db_rows[0]["actual_monthly_spend"] == 2950.0
+    assert db_rows[0]["projected_next_3m"] == 9000.0
+    assert db_rows[1]["run_date"] == "2026-11-19"
+    assert db_rows[1]["actual_monthly_spend"] == 3050.0
+    assert db_rows[1]["projected_monthly"] == 3150.0
+    assert db_rows[1]["monte_carlo_p50_3m"] == 9100.0
 
 
 def test_audit_forecast_snapshots_single_and_multi_month():
@@ -224,10 +242,10 @@ def test_get_latest_month_spend():
 
 def test_tune_forecast_settings_insufficient_history():
     short_rows = {("Bills", "Internet"): make_rows([-100.0] * 11)}
-    assert tune_forecast_settings(short_rows, None) is None
+    assert tune_forecast_settings(short_rows, None, current_split=True, current_weight=0.0) is None
 
 
-def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger(monkeypatch):
+def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger():
     # Monthly goal stepped up from $100 to $200 after month 6; annual goal has irregular $300 spikes.
     # Across rolling windows, split_by_goal_cadence=True with recent_weight=0.0 matches both patterns best.
     months = []
@@ -253,16 +271,13 @@ def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger(mon
     }
 
     # Set a suboptimal baseline (split=False, weight=0.5) so tuning finds a clear improvement
-    monkeypatch.setattr(ynab_budget_history, "SPLIT_BY_GOAL_CADENCE", False)
-    monkeypatch.setattr(ynab_budget_history, "RECENT_WEIGHT", 0.5)
-
     triggered_audit = {
         "windows_evaluated": 1,
         "avg_model_miss_3m": 1350.0,
         "avg_monte_carlo_miss_3m": 900.0,
         "band_hit_rate": 1.0,
     }
-    tuning_result = tune_forecast_settings(rows_by_category, triggered_audit)
+    tuning_result = tune_forecast_settings(rows_by_category, triggered_audit, current_split=False, current_weight=0.5)
 
     assert tuning_result is not None
     assert tuning_result["tuning_triggered"] is True
@@ -281,9 +296,9 @@ def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger(mon
         "avg_monte_carlo_miss_3m": 900.0,
         "band_hit_rate": 1.0,
     }
-    healthy_result = tune_forecast_settings(rows_by_category, healthy_audit)
+    healthy_result = tune_forecast_settings(rows_by_category, healthy_audit, current_split=False, current_weight=0.5)
     assert healthy_result["tuning_triggered"] is False
-    assert tune_forecast_settings(rows_by_category, None)["tuning_triggered"] is None
+    assert tune_forecast_settings(rows_by_category, None, current_split=False, current_weight=0.5)["tuning_triggered"] is None
 
 
 def test_shift_month_and_get_cutoff_month():
@@ -332,14 +347,30 @@ def test_backfill_forecast_snapshots_rebuilds_from_start_month(tmp_path, monkeyp
     assert [row["run_date"] for row in ordered] == ["2025-11-01", "2025-12-01", "2026-01-01"]
 
     # Check 2025-10 snapshot math: idx=11 has Internet=$200, Insurance=$0; Insurance 12m avg = 4 * 120 / 12 = $40
-    assert ordered[0]["split_by_goal_cadence"] == "True"
-    assert float(ordered[0]["recent_weight"]) == 0.0
     assert float(ordered[0]["actual_monthly_spend"]) == 200.0
     assert float(ordered[0]["projected_monthly"]) == 240.0
     assert float(ordered[0]["projected_next_3m"]) == 720.0
     # 2025-11 (idx=12) adds Insurance=$120 -> actual $320, 13m Insurance avg = 5 * 120 / 13 = $46.15
     assert float(ordered[1]["actual_monthly_spend"]) == 320.0
     assert float(ordered[1]["projected_monthly"]) == 246.15
+
+    conn = sqlite3.connect(tmp_path / DB_FILENAME)
+    conn.row_factory = sqlite3.Row
+    db_rows = conn.execute("SELECT * FROM forecast_snapshots ORDER BY last_history_month").fetchall()
+    settings_rows = conn.execute("SELECT * FROM model_settings ORDER BY updated_for_month").fetchall()
+    conn.close()
+
+    assert [row["last_history_month"] for row in db_rows] == ["2025-10", "2025-11", "2025-12"]
+    assert [row["run_date"] for row in db_rows] == ["2025-11-01", "2025-12-01", "2026-01-01"]
+    assert db_rows[0]["actual_monthly_spend"] == 200.0
+    assert db_rows[0]["projected_monthly"] == 240.0
+    assert db_rows[0]["projected_next_3m"] == 720.0
+    assert db_rows[1]["actual_monthly_spend"] == 320.0
+    assert db_rows[1]["projected_monthly"] == 246.15
+    assert settings_rows[0]["updated_for_month"] == "2025-10"
+    assert settings_rows[0]["split_by_goal_cadence"] == 1
+    assert settings_rows[0]["recent_weight"] == 0.0
+    assert settings_rows[0]["updated_at"] == "2025-11-01"
 
 
 def test_audit_matured_3m_snapshots():
@@ -368,8 +399,6 @@ def test_audit_matured_3m_snapshots():
 
 def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, monkeypatch):
     monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
-    monkeypatch.setattr(ynab_budget_history, "SPLIT_BY_GOAL_CADENCE", True)
-    monkeypatch.setattr(ynab_budget_history, "RECENT_WEIGHT", 0.0)
 
     # Step up non-monthly category from $100 to $300 in the recent 6m so recent_weight=1.0 beats 0.0
     rows_by_category = {
@@ -381,15 +410,15 @@ def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, mo
         {"last_history_month": "2026-01", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
         {"last_history_month": "2026-02", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
     ]
-    ordered_early = run_forecast_snapshot_step(rows_by_category, two_prior, run_date="2026-07-01")
-    assert float(ordered_early[-1]["recent_weight"]) == 0.0
+    ordered_early = run_forecast_snapshot_step(rows_by_category, two_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    assert load_model_settings("2027-01") == (True, 0.0)
 
     # With 3 prior snapshots and actuals way above P90, 2026-01 matures, triggers tuning, and adapts weight
     three_prior = two_prior + [
-        {"last_history_month": "2026-03", "actual_monthly_spend": "300.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
+        {"last_history_month": "2026-03", "actual_monthly_spend": "300.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0"},
     ]
-    ordered_adapted = run_forecast_snapshot_step(rows_by_category, three_prior, run_date="2026-07-01")
-    assert float(ordered_adapted[-1]["recent_weight"]) > 0.0
+    ordered_adapted = run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    assert load_model_settings("2027-01")[1] > 0.0
     assert float(ordered_adapted[-1]["projected_monthly"]) == 300.0
 
 
@@ -399,3 +428,18 @@ def test_parse_args_backfill_validation():
 
     with pytest.raises(SystemExit):
         parse_args(["--backfill-snapshots", "2025-13"])
+
+
+def test_model_settings_keeps_month_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    assert load_model_settings("2025-10") == (True, 0.0)
+
+    save_model_settings(False, 0.5, "2026-04", updated_at="2026-05-01")
+    assert load_model_settings("2026-12") == (False, 0.5)
+
+    conn = sqlite3.connect(tmp_path / DB_FILENAME)
+    rows = conn.execute(
+        "SELECT updated_for_month, split_by_goal_cadence, recent_weight FROM model_settings ORDER BY updated_for_month"
+    ).fetchall()
+    conn.close()
+    assert rows == [("2025-10", 1, 0.0), ("2026-04", 0, 0.5)]

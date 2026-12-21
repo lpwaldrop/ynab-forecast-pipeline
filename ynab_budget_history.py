@@ -12,8 +12,6 @@ from statistics import median
 # Settings
 MONTHS_TO_FETCH = 18
 RECENT_MONTHS = 6
-RECENT_WEIGHT = 0.0
-SPLIT_BY_GOAL_CADENCE = True
 TUNING_RECENT_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
 TUNING_CADENCE_OPTIONS = (False, True)
 SPIKE_THRESHOLD = 1.25
@@ -84,8 +82,6 @@ def init_db(conn):
                 last_history_month TEXT PRIMARY KEY,
                 run_date TEXT NOT NULL,
                 actual_monthly_spend REAL NOT NULL,
-                split_by_goal_cadence INTEGER NOT NULL,
-                recent_weight REAL NOT NULL,
                 projected_monthly REAL NOT NULL,
                 projected_next_3m REAL NOT NULL,
                 monte_carlo_runs INTEGER NOT NULL,
@@ -93,6 +89,16 @@ def init_db(conn):
                 monte_carlo_p50_3m REAL NOT NULL,
                 monte_carlo_p90_3m REAL NOT NULL,
                 monte_carlo_mean_3m REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_settings (
+                updated_for_month TEXT PRIMARY KEY,
+                split_by_goal_cadence INTEGER NOT NULL,
+                recent_weight REAL NOT NULL,
+                updated_at TEXT NOT NULL
             )
             """
         )
@@ -131,6 +137,46 @@ def delete_db(table_name):
         conn.execute(f"DELETE FROM {table_name}")
     conn.close()
 
+def save_model_settings(split_by_goal_cadence, recent_weight, updated_for_month, updated_at=None):
+    """Save a model_settings row keyed by updated_for_month."""
+    updated_at = updated_at or datetime.date.today().isoformat()
+    write_db(
+        "model_settings",
+        [{
+            "updated_for_month": updated_for_month,
+            "split_by_goal_cadence": int(bool(split_by_goal_cadence)),
+            "recent_weight": float(recent_weight),
+            "updated_at": updated_at,
+        }],
+        "updated_for_month",
+    )
+
+def load_model_settings(updated_for_month, updated_at=None):
+    """Return the latest (split_by_goal_cadence, recent_weight) from model_settings."""
+    conn = get_db_connection()
+    row = conn.execute(
+        """
+        SELECT split_by_goal_cadence, recent_weight
+        FROM model_settings
+        WHERE updated_for_month < :updated_for_month
+        ORDER BY updated_for_month DESC
+        LIMIT 1
+        """,
+        {"updated_for_month": updated_for_month},
+    ).fetchone()
+    conn.close()
+    if row is None:
+        split_by_goal_cadence = True
+        recent_weight = 0.0
+        save_model_settings(
+            split_by_goal_cadence,
+            recent_weight,
+            updated_for_month,
+            updated_at=updated_at,
+        )
+        return split_by_goal_cadence, recent_weight
+    return bool(row["split_by_goal_cadence"]), float(row["recent_weight"])
+
 def get_monthly_target(goal_target, goal_cadence):
     if goal_target:
         if goal_cadence == MONTHLY_GOAL_CADENCE:
@@ -139,15 +185,10 @@ def get_monthly_target(goal_target, goal_cadence):
             return round(goal_target / 12.0, 2)
     return None
 
-def project_monthly_spend(category_rows, recent_weight=None, split_by_goal_cadence=None):
+def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
     # Use recent average for monthly goals when cadence splitting is enabled
-    if recent_weight is None or split_by_goal_cadence is not None:
-        use_split = SPLIT_BY_GOAL_CADENCE if split_by_goal_cadence is None else split_by_goal_cadence
-        base_weight = RECENT_WEIGHT if recent_weight is None else recent_weight
-        if use_split and category_rows[-1]["goal_cadence"] == MONTHLY_GOAL_CADENCE:
-            recent_weight = 1.0
-        else:
-            recent_weight = base_weight
+    if split_by_goal_cadence and category_rows[-1]["goal_cadence"] == MONTHLY_GOAL_CADENCE:
+        recent_weight = 1.0
 
     # Blend the full-window average with the most recent N months
     # Flip activity sign so spending is positive and refunds reduce total spent
@@ -156,7 +197,7 @@ def project_monthly_spend(category_rows, recent_weight=None, split_by_goal_caden
     recent_avg = sum((row["activity"] * -1) for row in recent_month_rows) / len(recent_month_rows)
     return round((1 - recent_weight) * long_avg + recent_weight * recent_avg, 2)
 
-def compare_3m_projections(rows_by_category, train_months=None, recent_weight=None, split_by_goal_cadence=None):
+def compare_3m_projections(rows_by_category, recent_weight, split_by_goal_cadence, train_months=None):
     # Score 3-month predictions for each category on one (sample -> actual) window
     results = []
     test_window_dates = ""
@@ -177,9 +218,9 @@ def compare_3m_projections(rows_by_category, train_months=None, recent_weight=No
             test_window_dates = f"{test_month_rows[0]['month'][:7]} to {test_month_rows[-1]['month'][:7]}"
 
         # recent_weight=0.0 averages the full test_month_rows slice without weighting
-        actual_monthly_spend = project_monthly_spend(test_month_rows, recent_weight=0.0)
-        long_avg_projected = project_monthly_spend(train_month_rows, recent_weight=0.0)
-        recent_avg_projected = project_monthly_spend(train_month_rows, recent_weight=1.0)
+        actual_monthly_spend = project_monthly_spend(test_month_rows, recent_weight=0.0, split_by_goal_cadence=False)
+        long_avg_projected = project_monthly_spend(train_month_rows, recent_weight=0.0, split_by_goal_cadence=False)
+        recent_avg_projected = project_monthly_spend(train_month_rows, recent_weight=1.0, split_by_goal_cadence=False)
         model_projected = project_monthly_spend(
             train_month_rows,
             recent_weight=recent_weight,
@@ -473,9 +514,11 @@ def plot_category_summary(category_summaries):
     chart_path = OUTPUT_FOLDER.joinpath(CHART_FILENAME)
     fig.write_html(chart_path)
 
-def backtest_last_3_months(rows_by_category):
+def backtest_last_3_months(rows_by_category, recent_weight, split_by_goal_cadence):
     # Test the projection formula using earlier months to predict the last 3 completed months
-    results, _ = compare_3m_projections(rows_by_category)
+    results, _ = compare_3m_projections(
+        rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence
+    )
 
     results.sort(key=lambda row: abs(row["miss_model"]), reverse=True)
     write_csv(BACKTEST_FILENAME, results)
@@ -487,7 +530,7 @@ def backtest_last_3_months(rows_by_category):
             f"{RECENT_MONTHS}m Avg: ${avg_miss_recent:.2f} | Model: ${avg_miss_model:.2f} (Median: ${median_miss_model:.2f})"
         )
 
-def forecast_next_3_months(rows_by_category, run_date=None, recent_weight=None, split_by_goal_cadence=None):
+def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadence, run_date=None):
     # Apply the same projection formula to all 18 months to forecast the next 3 months
     run_date = run_date or datetime.date.today().isoformat()
 
@@ -521,7 +564,7 @@ def forecast_next_3_months(rows_by_category, run_date=None, recent_weight=None, 
         "projected_next_3m": round(total_3m, 2),
     }
 
-def walk_forward_validate_3m(rows_by_category):
+def walk_forward_validate_3m(rows_by_category, recent_weight, split_by_goal_cadence):
     # Test the projection formula across multiple 3-month periods (9m, 12m, and 15m training)
     periods_tested = 0
     total_long = 0.0
@@ -529,7 +572,12 @@ def walk_forward_validate_3m(rows_by_category):
     total_model = 0.0
 
     for train_months in range(9, (MONTHS_TO_FETCH - 2), 3):
-        results, test_window_dates = compare_3m_projections(rows_by_category, train_months=train_months)
+        results, test_window_dates = compare_3m_projections(
+            rows_by_category,
+            train_months=train_months,
+            recent_weight=recent_weight,
+            split_by_goal_cadence=split_by_goal_cadence,
+        )
         if not results:
             continue
 
@@ -576,37 +624,19 @@ def get_latest_month_spend(rows_by_category):
 
 def load_forecast_snapshots():
     """Load existing forecast snapshot rows keyed by last_history_month."""
-    path = OUTPUT_FOLDER.joinpath(SNAPSHOTS_FILENAME)
-    snapshots_by_month = {}
-    if path.exists():
-        with path.open("r", newline="", encoding="utf-8") as csv_file:
-            for existing_row in csv.DictReader(csv_file):
-                if existing_row.get("last_history_month"):
-                    snapshots_by_month[existing_row["last_history_month"]] = existing_row
-    return snapshots_by_month
-
-def get_snapshot_settings(snapshot_row=None):
-    """Return (split_by_goal_cadence, recent_weight) from a snapshot row or default config."""
-    if snapshot_row:
-        raw_split = snapshot_row["split_by_goal_cadence"]
-        split_val = raw_split if isinstance(raw_split, bool) else str(raw_split).strip().lower() in ("true", "1")
-        return split_val, float(snapshot_row["recent_weight"])
-    return bool(SPLIT_BY_GOAL_CADENCE), float(RECENT_WEIGHT)
+    conn = get_db_connection()
+    rows = conn.execute("SELECT * FROM forecast_snapshots ORDER BY last_history_month").fetchall()
+    conn.close()
+    return {row["last_history_month"]: dict(row) for row in rows}
 
 def save_forecast_snapshot(
     forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
-    split_by_goal_cadence=None, recent_weight=None,
 ):
     """Upsert one summary snapshot row per completed history month for future forecast audits."""
-    active_split = bool(SPLIT_BY_GOAL_CADENCE if split_by_goal_cadence is None else split_by_goal_cadence)
-    active_weight = float(RECENT_WEIGHT if recent_weight is None else recent_weight)
-
     snapshot = {
         "last_history_month": last_history_month,
         "run_date": forecast_summary["run_date"],
         "actual_monthly_spend": actual_monthly_spend,
-        "split_by_goal_cadence": active_split,
-        "recent_weight": active_weight,
         "projected_monthly": forecast_summary["projected_monthly"],
         "projected_next_3m": forecast_summary["projected_next_3m"],
         "monte_carlo_runs": monte_carlo_summary["runs"],
@@ -621,13 +651,12 @@ def save_forecast_snapshot(
     ordered_snapshots = [snapshots_by_month[month] for month in sorted(snapshots_by_month)]
     write_csv(SNAPSHOTS_FILENAME, ordered_snapshots)
     write_db("forecast_snapshots", [snapshot], "last_history_month")
-    print(f"\nSaved forecast snapshot ({last_history_month}, split={active_split}, weight={active_weight}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
+    print(f"\nSaved forecast snapshot ({last_history_month}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
     return ordered_snapshots
 
-def run_forecast_snapshot_step(rows_by_category, prior_snapshots, run_date=None):
+def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight, run_date=None):
     """Audit prior snapshots, adjust weights if triggered, forecast 3m, and save the snapshot."""
     last_history_month, actual_monthly_spend = get_latest_month_spend(rows_by_category)
-    active_split, active_weight = get_snapshot_settings(prior_snapshots[-1] if prior_snapshots else None)
 
     snapshots_for_audit = list(prior_snapshots) + [
         {"last_history_month": last_history_month, "actual_monthly_spend": actual_monthly_spend}
@@ -639,20 +668,26 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, run_date=None)
             active_split = tuning["best"]["split_by_goal_cadence"]
             active_weight = tuning["best"]["recent_weight"]
 
+    save_model_settings(active_split, active_weight, last_history_month, updated_at=run_date)
+
     forecast_summary = forecast_next_3_months(
-        rows_by_category, run_date=run_date, recent_weight=active_weight, split_by_goal_cadence=active_split
+        rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split, run_date=run_date
     )
     monte_carlo_summary = monte_carlo_forecast(rows_by_category)
     return save_forecast_snapshot(
         forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
-        split_by_goal_cadence=active_split, recent_weight=active_weight,
     )
 
 def backfill_forecast_snapshots(history_rows, start_month):
     """Rebuild monthly forecast snapshots from start_month through the latest closed month."""
     OUTPUT_FOLDER.joinpath(SNAPSHOTS_FILENAME).unlink(missing_ok=True)
     delete_db("forecast_snapshots")
+    delete_db("model_settings")
 
+    active_split, active_weight = load_model_settings(
+        start_month.strftime("%Y-%m"),
+        updated_at=shift_month(start_month, 1).isoformat(),
+    )
     end_month = parse_month_arg(max(row["month"][:7] for row in history_rows))
     ordered_snapshots = []
     target_month = start_month
@@ -665,7 +700,10 @@ def backfill_forecast_snapshots(history_rows, start_month):
         window_rows = [row for row in history_rows if window_start_str <= row["month"] < as_of_str]
         rows_by_category = group_by_category(window_rows)
         if window_rows and get_latest_month_spend(rows_by_category)[0] == target_month_key:
-            ordered_snapshots = run_forecast_snapshot_step(rows_by_category, ordered_snapshots, run_date=as_of_str)
+            ordered_snapshots = run_forecast_snapshot_step(
+                rows_by_category, ordered_snapshots, active_split, active_weight, run_date=as_of_str
+            )
+            active_split, active_weight = load_model_settings(as_of_month.strftime("%Y-%m"))
         target_month = shift_month(target_month, 1)
 
     return ordered_snapshots
@@ -802,7 +840,7 @@ def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cade
         "median_category_miss": round(median_category_miss_sum / periods_tested, 2),
     }
 
-def tune_forecast_settings(rows_by_category, audit_summary, current_split=None, current_weight=None):
+def tune_forecast_settings(rows_by_category, audit_summary, current_split, current_weight):
     """Compare parameter candidates across rolling 3m windows against active config and snapshot audit."""
     max_months = max(len(rows) for rows in rows_by_category.values())
     if max_months < 12:
@@ -812,8 +850,8 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split=None, 
     last_valid_train_months = max_months - 3
     train_windows = list(range(9, last_valid_train_months + 1, 3))
 
-    active_split = bool(SPLIT_BY_GOAL_CADENCE if current_split is None else current_split)
-    active_weight = float(RECENT_WEIGHT if current_weight is None else current_weight)
+    active_split = bool(current_split)
+    active_weight = float(current_weight)
     current_settings = (active_split, active_weight)
     setting_combinations = []
     for split_by_cadence in TUNING_CADENCE_OPTIONS:
@@ -903,16 +941,18 @@ def main(argv=None):
         rows_by_category = group_by_category(history_rows)
         category_summaries = summarize_categories(rows_by_category)
         plot_category_summary(category_summaries)
-        backtest_last_3_months(rows_by_category)
-        walk_forward_validate_3m(rows_by_category)
         last_history_month, _ = get_latest_month_spend(rows_by_category)
+        active_split, active_weight = load_model_settings(last_history_month)
+        backtest_last_3_months(rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split)
+        walk_forward_validate_3m(rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split)
         existing_snapshots = load_forecast_snapshots()
         prior_snapshots = [existing_snapshots[m] for m in sorted(existing_snapshots) if m < last_history_month]
-        ordered_snapshots = run_forecast_snapshot_step(rows_by_category, prior_snapshots)
+        ordered_snapshots = run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight)
         tune_rows = rows_by_category
 
     audit_summary = audit_forecast_snapshots(ordered_snapshots)
-    active_split, active_weight = get_snapshot_settings(ordered_snapshots[-1])
+    next_month = shift_month(parse_month_arg(ordered_snapshots[-1]["last_history_month"]), 1).strftime("%Y-%m")
+    active_split, active_weight = load_model_settings(next_month)
     tune_forecast_settings(tune_rows, audit_summary, current_split=active_split, current_weight=active_weight)
 
 if __name__ == "__main__":

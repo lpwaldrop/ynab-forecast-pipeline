@@ -25,7 +25,7 @@ Common commands (run from `ynab-forecast-pipeline/`):
 ```powershell
 python ynab_budget_history.py                              # Run full pipeline
 python ynab_budget_history.py --backfill-snapshots 2025-10 # Rebuild snapshots from YYYY-MM
-python -m pytest --verbose                                 # Run all 17 unit tests
+python -m pytest --verbose                                 # Run all 18 unit tests
 ```
 
 ---
@@ -38,8 +38,6 @@ Defined at the top of [ynab_budget_history.py](ynab_budget_history.py):
 | --- | --- | --- |
 | `MONTHS_TO_FETCH` | `18` | Completed historical months to fetch |
 | `RECENT_MONTHS` | `6` | Window size for recent-spending average |
-| `RECENT_WEIGHT` | `0.0` | Weight (`0.0`–`1.0`) on `RECENT_MONTHS` (`0.0` = full history, `1.0` = recent only) |
-| `SPLIT_BY_GOAL_CADENCE` | `True` | When `True`, monthly goals (`goal_cadence == 1`) use `recent_weight = 1.0`; annual/other use `RECENT_WEIGHT` |
 | `TUNING_RECENT_WEIGHTS` | `(0.0, 0.25, 0.5, 0.75, 1.0)` | Candidate weights tested by `tune_forecast_settings()` |
 | `TUNING_CADENCE_OPTIONS` | `(False, True)` | Cadence-split options tested during tuning |
 | `SPIKE_THRESHOLD` | `1.25` | Flags months where `budgeted > 1.25 * monthly_target` |
@@ -88,7 +86,7 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 python -c "from ynab_budget_history import get_cutoff_month; print(get_cutoff_month(18))"
 python -c "from ynab_budget_history import milliunits_to_currency; print(milliunits_to_currency(-45670))"
 python -c "from ynab_budget_history import get_monthly_target; print(get_monthly_target(1200.0, 13), get_monthly_target(250.0, 1))"
-python -c "from ynab_budget_history import project_monthly_spend; r = [{'activity': -100.0, 'goal_cadence': 13}]*6 + [{'activity': -200.0, 'goal_cadence': 13}]*6; print(project_monthly_spend(r), project_monthly_spend(r, recent_weight=1.0))"
+python -c "from ynab_budget_history import project_monthly_spend; r = [{'activity': -100.0, 'goal_cadence': 13}]*6 + [{'activity': -200.0, 'goal_cadence': 13}]*6; print(project_monthly_spend(r, 0.0, True), project_monthly_spend(r, 1.0, False))"
 python -c "from ynab_budget_history import simulate_3m_spend; g = {('A','Fixed'): [{'activity': -100.0}]*6, ('B','Spiky'): [{'activity': -100.0}]*5 + [{'activity': -500.0}]}; print(simulate_3m_spend(g, runs=500, seed=42))"
 ```
 
@@ -101,12 +99,36 @@ All outputs resolve relative to `__file__` into `ynab-forecast-pipeline/outputs/
 | Current File | Target SQLite Table | Primary Key | Status / Notes |
 | --- | --- | --- | --- |
 | `ynab_budget_history_18m.csv` | `monthly_history` | `(month, category_group, category_name)` | Pending — upsert retains >18m locally |
-| `ynab_forecast_snapshots.csv` | `forecast_snapshots` | `last_history_month` | **Dual-writing** (`write_db` + CSV); switch reads to SQLite |
+| `ynab_forecast_snapshots.csv` | `forecast_snapshots` | `last_history_month` | **Reading from SQLite**; still dual-writing CSV backup until cleanup PR |
+| *(SQLite only)* | `model_settings` | `updated_for_month` | **Active** — tracks `(split_by_goal_cadence, recent_weight)` change history (seeded on first run) |
 | `ynab_forecast_3m.csv` | `category_forecasts` | `(last_history_month, category_group, category_name)` | Pending — archives per closed month instead of overwriting |
 | `ynab_montecarlo_3m.csv` | `montecarlo_risks` | `(last_history_month, category_group, category_name)` | Pending — archives per closed month instead of overwriting |
 | `ynab_category_summary_18m.csv` | *(Drop CSV write)* | — | Only feeds `plot_category_summary()`; return in memory |
 | `ynab_backtest_3m.csv` | *(Drop / retire)* | — | Covered by `walk_forward_validate_3m()` and snapshot audits |
 | `ynab_category_summary_18m.html` | *(Standalone chart)* | — | Interactive Plotly output; near-term deprecation candidate |
+
+### Handling Schema Changes
+
+`CREATE TABLE IF NOT EXISTS` only creates missing tables—it never changes columns on a table that already exists.
+
+- With any schema change run `ALTER TABLE` directly in SQLite3 Editor's query window:
+
+  ```sql
+  ALTER TABLE <table_name> DROP COLUMN <column_name_1>;
+  ALTER TABLE <table_name> DROP COLUMN <column_name_2>;
+  ```
+
+  Or adding a new column:
+
+  ```sql
+  ALTER TABLE <table_name> ADD COLUMN <column_name> <type>;
+  ```
+
+- Or run the same SQL from PowerShell with Python's built-in `sqlite3` (no extension needed):
+
+  ```powershell
+  python -c "import sqlite3; c=sqlite3.connect('outputs/ynab_forecast.db'); c.execute('ALTER TABLE <table_name> DROP COLUMN <column_name>'); c.commit(); c.close()"
+  ```
 
 ---
 
@@ -159,6 +181,7 @@ Replace overwriting CSVs with `outputs/ynab_forecast.db` to retain >18 months of
 
 - [x] Branch created; `DB_FILENAME`, `get_db_connection()` (resolving `OUTPUT_FOLDER` at call time so `monkeypatch` keeps tests isolated), `init_db()`, `write_db()`, `delete_db()`, and `get_snapshot_settings()` `0`/`1` boolean handling added.
 - [x] Dual-writing `forecast_snapshots` into SQLite and clearing it in `backfill_forecast_snapshots()`.
+- [x] Added `model_settings` table (`updated_for_month` PK) with `load_model_settings()` / `save_model_settings()`, removed top-level `RECENT_WEIGHT` / `SPLIT_BY_GOAL_CADENCE`, dropped those two redundant columns from `forecast_snapshots` (and `get_snapshot_settings()`), and verified both tables match (`14` rows each, `2025-10`–`2026-11`) via `--backfill-snapshots 2025-10` and `18` passing tests.
 - [ ] Add `monthly_history`, `category_forecasts`, and `montecarlo_risks` tables to `init_db()` (optionally add `RETENTION_MONTHS = 36` or `None`).
 - [ ] Update `export_budget_history()` to upsert into `monthly_history` and query back (`WHERE month >= cutoff_month`, converting `hidden` via `bool(...)`, and re-applying `EXCLUDED_CATEGORIES` / `EXCLUDED_GROUPS` / `hidden` filters so removed categories don't reappear).
 - [ ] Pass `last_history_month` through `run_forecast_snapshot_step()` into `forecast_next_3_months()` and `monte_carlo_forecast()`; delete existing rows for that `last_history_month` before inserting so `$0` categories don't leave stale entries. Clear all 3 snapshot tables in `backfill_forecast_snapshots()`.
