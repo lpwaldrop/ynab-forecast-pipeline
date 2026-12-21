@@ -1,10 +1,8 @@
 import argparse
-import csv
 import sqlite3
 import datetime
 import random
 import keyring
-import plotly.graph_objects as go
 import ynab
 from pathlib import Path
 from statistics import median
@@ -14,8 +12,6 @@ MONTHS_TO_FETCH = 18
 RECENT_MONTHS = 6
 TUNING_RECENT_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
 TUNING_CADENCE_OPTIONS = (False, True)
-SPIKE_THRESHOLD = 1.25
-TARGET_BAND_PCT = 10
 TARGET_BAND_COVERAGE = 0.80
 SIMULATION_RUNS = 2000
 SIMULATION_SEED = 42
@@ -26,20 +22,9 @@ EXCLUDED_GROUPS = ["Internal Master Category", "Credit Card Payments", "Savings 
 MONTHLY_GOAL_CADENCE = 1
 ANNUAL_GOAL_CADENCE = 13
 
-# Output files
+# Output database
 SCRIPT_FOLDER = Path(__file__).resolve().parent
 OUTPUT_FOLDER = SCRIPT_FOLDER.joinpath("outputs")
-
-# Remove these constants
-HISTORY_FILENAME = f"ynab_budget_history_{MONTHS_TO_FETCH}m.csv"
-SUMMARY_FILENAME = f"ynab_category_summary_{MONTHS_TO_FETCH}m.csv"
-CHART_FILENAME = f"ynab_category_summary_{MONTHS_TO_FETCH}m.html"
-BACKTEST_FILENAME = "ynab_backtest_3m.csv"
-FORECAST_FILENAME = "ynab_forecast_3m.csv"
-SIMULATION_FILENAME = "ynab_montecarlo_3m.csv"
-SNAPSHOTS_FILENAME = "ynab_forecast_snapshots.csv"
-
-# Replace output file constants with a database
 DB_FILENAME = "ynab_forecast.db"
 
 # Helpers
@@ -103,17 +88,6 @@ def init_db(conn):
             """
         )
 
-# Replace write_csv with write_db later 
-def write_csv(filename, rows):
-    if not rows:
-        return
-    OUTPUT_FOLDER.mkdir(exist_ok=True)
-    path = OUTPUT_FOLDER.joinpath(filename)
-    with path.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=rows[0].keys())
-        writer.writeheader()
-        writer.writerows(rows)
-
 def write_db(table_name, rows, conflict_column):
     if not rows:
         return
@@ -176,14 +150,6 @@ def load_model_settings(updated_for_month, updated_at=None):
         )
         return split_by_goal_cadence, recent_weight
     return bool(row["split_by_goal_cadence"]), float(row["recent_weight"])
-
-def get_monthly_target(goal_target, goal_cadence):
-    if goal_target:
-        if goal_cadence == MONTHLY_GOAL_CADENCE:
-            return round(goal_target, 2)
-        if goal_cadence == ANNUAL_GOAL_CADENCE:
-            return round(goal_target / 12.0, 2)
-    return None
 
 def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
     # Use recent average for monthly goals when cadence splitting is enabled
@@ -366,7 +332,6 @@ def export_budget_history(cutoff_month=None):
                     }
                 )
 
-    write_csv(HISTORY_FILENAME, rows)
     return rows
 
 def group_by_category(history_rows):
@@ -377,158 +342,6 @@ def group_by_category(history_rows):
             rows_by_category[category_key] = []
         rows_by_category[category_key].append(row)
     return rows_by_category
-
-def summarize_categories(rows_by_category):
-    category_summaries = []
-    for category_key in sorted(rows_by_category.keys()):
-        category_group, category_name = category_key
-        category_rows = rows_by_category[category_key]
-        months_count = len(category_rows)
-
-        # Use the most recent month in the export for the category's current goal settings
-        latest = category_rows[-1]
-        goal_cadence = latest["goal_cadence"]
-        goal_target = latest["goal_target"]
-        monthly_target = get_monthly_target(goal_target, goal_cadence)
-
-        total_spent = 0.0
-        total_budgeted = 0.0
-        overfunded_months = 0
-        max_overfunded = 0.0
-        budgeted_spikes = 0
-        for row in category_rows:
-            # YNAB stores spending as negative activity (and refunds as positive), so flip the sign
-            total_spent += (row["activity"] * -1)
-            total_budgeted += row["budgeted"]
-
-            if row["goal_overall_funded"] is not None and row["goal_target"] is not None:
-                overfunded = round((row["goal_overall_funded"] - row["goal_target"]), 2)
-                if overfunded > 0:
-                    overfunded_months += 1
-                    if overfunded > max_overfunded:
-                        max_overfunded = overfunded
-
-            if monthly_target and row["budgeted"] > (SPIKE_THRESHOLD * monthly_target):
-                budgeted_spikes += 1
-
-        avg_monthly_spent = round((total_spent / months_count), 2)
-        avg_monthly_budgeted = round((total_budgeted / months_count), 2)
-
-        recent_month_rows = category_rows[-RECENT_MONTHS:]
-        recent_months_spent = sum((row["activity"] * -1) for row in recent_month_rows)
-        avg_recent_months_spent = round((recent_months_spent / len(recent_month_rows)), 2)
-
-        trend_vs_long_pct = None
-        if avg_monthly_spent > 0:
-            trend_vs_long_pct = round(((avg_recent_months_spent - avg_monthly_spent) / avg_monthly_spent) * 100, 1)
-
-        pct_vs_target = None
-        if monthly_target:
-            pct_vs_target = round(((avg_monthly_spent - monthly_target) / monthly_target) * 100, 1)
-
-        category_summaries.append(
-            {
-                "category_group": category_group,
-                "category_name": category_name,
-                "hidden": latest["hidden"],
-                "months_count": months_count,
-                "goal_type": latest["goal_type"],
-                "goal_cadence": goal_cadence,
-                "goal_target": goal_target,
-                "monthly_target": monthly_target,
-                "avg_monthly_budgeted": avg_monthly_budgeted,
-                "avg_monthly_spent": avg_monthly_spent,
-                f"avg_recent_{RECENT_MONTHS}m_spent": avg_recent_months_spent,
-                f"trend_vs_{MONTHS_TO_FETCH}m_pct": trend_vs_long_pct,
-                "pct_vs_target": pct_vs_target,
-                "overfunded_months": overfunded_months,
-                "max_overfunded": max_overfunded,
-                "budgeted_spikes": budgeted_spikes,
-            }
-        )
-
-    write_csv(SUMMARY_FILENAME, category_summaries)
-    return category_summaries
-
-def plot_category_summary(category_summaries):
-    # Keep only categories with a monthly or annual target
-    targeted_categories = [row for row in category_summaries if row["pct_vs_target"] is not None]
-
-    # Sort ascending so the biggest overspenders appear at the top of the horizontal bar chart
-    targeted_categories.sort(key=lambda row: row["pct_vs_target"])
-
-    category_names = []
-    pct_values = []
-    bar_colors = []
-    hover_texts = []
-    for row in targeted_categories:
-        pct = row["pct_vs_target"]
-        category_names.append(row["category_name"])
-        pct_values.append(pct)
-        if pct > TARGET_BAND_PCT:
-            bar_colors.append("indianred")
-        elif pct < -TARGET_BAND_PCT:
-            bar_colors.append("skyblue")
-        else:
-            bar_colors.append("mediumseagreen")
-
-        hover_texts.append(
-            f"<b>{row['category_name']}</b> ({row['category_group']})<br>"
-            f"Monthly Target: ${row['monthly_target']:.2f}<br>"
-            f"Avg Monthly Spent ({MONTHS_TO_FETCH}m): ${row['avg_monthly_spent']:.2f}<br>"
-            f"Last {RECENT_MONTHS}m Avg Spent: ${row[f'avg_recent_{RECENT_MONTHS}m_spent']:.2f}<br>"
-            f"% vs. Overall {MONTHS_TO_FETCH}m Target: {pct:+.1f}%<br>"
-            f"Budgeted Spikes: {row['budgeted_spikes']}<br>"
-            f"Overfunded Months: {row['overfunded_months']}"
-        )
-
-    fig = go.Figure(
-        go.Bar(
-            x=pct_values,
-            y=category_names,
-            orientation="h",
-            marker_color=bar_colors,
-            hovertext=hover_texts,
-            hoverinfo="text",
-        )
-    )
-
-    for x in (-TARGET_BAND_PCT, TARGET_BAND_PCT):
-        fig.add_vline(x, line_color="green", line_dash="dash", line_width=1, annotation_text=f"{x}%", annotation_position="bottom", annotation_font_color="green")
-    fig.add_vline(x=0, line_color="black", line_width=1)
-
-    fig.update_layout(
-        title={
-            "text": f"{MONTHS_TO_FETCH}-Month Average Spend vs. Goal Target (%)",
-            "x": 0.5,
-            "xref": "paper",
-            "xanchor": "center",
-        },
-        xaxis_title="% Difference vs. Monthly Target",
-        height=max(600, (len(targeted_categories) * 24)),
-        template="plotly_white",
-        showlegend=False,
-    )
-
-    OUTPUT_FOLDER.mkdir(exist_ok=True)
-    chart_path = OUTPUT_FOLDER.joinpath(CHART_FILENAME)
-    fig.write_html(chart_path)
-
-def backtest_last_3_months(rows_by_category, recent_weight, split_by_goal_cadence):
-    # Test the projection formula using earlier months to predict the last 3 completed months
-    results, _ = compare_3m_projections(
-        rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence
-    )
-
-    results.sort(key=lambda row: abs(row["miss_model"]), reverse=True)
-    write_csv(BACKTEST_FILENAME, results)
-
-    if results:
-        avg_miss_long, avg_miss_recent, avg_miss_model, median_miss_model = avg_category_misses(results)
-        print(
-            f"\nBacktest avg miss/category -> Long Avg: ${avg_miss_long:.2f} | "
-            f"{RECENT_MONTHS}m Avg: ${avg_miss_recent:.2f} | Model: ${avg_miss_model:.2f} (Median: ${median_miss_model:.2f})"
-        )
 
 def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadence, run_date=None):
     # Apply the same projection formula to all 18 months to forecast the next 3 months
@@ -555,55 +368,18 @@ def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadenc
         )
 
     forecasts.sort(key=lambda row: row["projected_next_3m"], reverse=True)
-    write_csv(FORECAST_FILENAME, forecasts)
 
     print(f"\nForecast total spend (next 3m) -> ${total_3m:,.2f} (${total_monthly:,.2f}/mo)")
     return {
         "run_date": run_date,
         "projected_monthly": round(total_monthly, 2),
         "projected_next_3m": round(total_3m, 2),
+        "categories": forecasts,
     }
 
-def walk_forward_validate_3m(rows_by_category, recent_weight, split_by_goal_cadence):
-    # Test the projection formula across multiple 3-month periods (9m, 12m, and 15m training)
-    periods_tested = 0
-    total_long = 0.0
-    total_recent = 0.0
-    total_model = 0.0
-
-    for train_months in range(9, (MONTHS_TO_FETCH - 2), 3):
-        results, test_window_dates = compare_3m_projections(
-            rows_by_category,
-            train_months=train_months,
-            recent_weight=recent_weight,
-            split_by_goal_cadence=split_by_goal_cadence,
-        )
-        if not results:
-            continue
-
-        avg_miss_long, avg_miss_recent, avg_miss_model, median_miss_model = avg_category_misses(results)
-        periods_tested += 1
-        total_long += avg_miss_long
-        total_recent += avg_miss_recent
-        total_model += avg_miss_model
-        print(
-            f"\nWalk-forward {test_window_dates} ({train_months:>2}m train) -> "
-            f"Long: ${avg_miss_long:.2f} | {RECENT_MONTHS}m: ${avg_miss_recent:.2f} | Model: ${avg_miss_model:.2f} (Median: ${median_miss_model:.2f})"
-        )
-
-    if periods_tested:
-        overall_long = total_long / periods_tested
-        overall_recent = total_recent / periods_tested
-        overall_model = total_model / periods_tested
-        print(
-            f"{'\nWalk-forward overall avg':<44} -> "
-            f"Long: ${overall_long:.2f} | {RECENT_MONTHS}m: ${overall_recent:.2f} | Model: ${overall_model:.2f}"
-        )
-
 def monte_carlo_forecast(rows_by_category):
-    total_summary, category_risks = simulate_3m_spend(rows_by_category)
+    total_summary, _ = simulate_3m_spend(rows_by_category)
 
-    write_csv(SIMULATION_FILENAME, category_risks)
     print(
         f"\nMonte Carlo 3m spend ({total_summary['runs']} runs) -> "
         f"P10: ${total_summary['p10']:,.2f} | P50: ${total_summary['p50']:,.2f} | P90: ${total_summary['p90']:,.2f}"
@@ -646,12 +422,9 @@ def save_forecast_snapshot(
         "monte_carlo_mean_3m": monte_carlo_summary["mean"],
     }
 
-    snapshots_by_month = load_forecast_snapshots()
-    snapshots_by_month[last_history_month] = snapshot
-    ordered_snapshots = [snapshots_by_month[month] for month in sorted(snapshots_by_month)]
-    write_csv(SNAPSHOTS_FILENAME, ordered_snapshots)
     write_db("forecast_snapshots", [snapshot], "last_history_month")
-    print(f"\nSaved forecast snapshot ({last_history_month}) -> {SNAPSHOTS_FILENAME} ({len(ordered_snapshots)} total)")
+    ordered_snapshots = list(load_forecast_snapshots().values())
+    print(f"\nSaved forecast snapshot ({last_history_month}) -> {DB_FILENAME} ({len(ordered_snapshots)} total)")
     return ordered_snapshots
 
 def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight, run_date=None):
@@ -680,7 +453,6 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, 
 
 def backfill_forecast_snapshots(history_rows, start_month):
     """Rebuild monthly forecast snapshots from start_month through the latest closed month."""
-    OUTPUT_FOLDER.joinpath(SNAPSHOTS_FILENAME).unlink(missing_ok=True)
     delete_db("forecast_snapshots")
     delete_db("model_settings")
 
@@ -939,12 +711,8 @@ def main(argv=None):
         tune_rows = group_by_category([row for row in history_rows if row["month"] >= latest_cutoff])
     else:
         rows_by_category = group_by_category(history_rows)
-        category_summaries = summarize_categories(rows_by_category)
-        plot_category_summary(category_summaries)
         last_history_month, _ = get_latest_month_spend(rows_by_category)
         active_split, active_weight = load_model_settings(last_history_month)
-        backtest_last_3_months(rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split)
-        walk_forward_validate_3m(rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split)
         existing_snapshots = load_forecast_snapshots()
         prior_snapshots = [existing_snapshots[m] for m in sorted(existing_snapshots) if m < last_history_month]
         ordered_snapshots = run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight)
