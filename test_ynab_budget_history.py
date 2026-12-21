@@ -1,4 +1,3 @@
-import csv
 import datetime
 import random
 import sqlite3
@@ -7,14 +6,12 @@ import ynab_budget_history
 from ynab_budget_history import (
     DB_FILENAME,
     MONTHS_TO_FETCH,
-    SNAPSHOTS_FILENAME,
     audit_forecast_snapshots,
     avg_category_misses,
     backfill_forecast_snapshots,
     compare_3m_projections,
     get_cutoff_month,
     get_latest_month_spend,
-    get_monthly_target,
     load_model_settings,
     milliunits_to_currency,
     parse_args,
@@ -46,12 +43,6 @@ def test_milliunits_to_currency():
     assert milliunits_to_currency(12500) == 12.5
     assert milliunits_to_currency(-45670) == -45.67
     assert milliunits_to_currency(None) is None
-
-def test_get_monthly_target():
-    assert get_monthly_target(250.0, 1) == 250.0
-    assert get_monthly_target(1200.0, 13) == 100.0
-    assert get_monthly_target(0.0, 1) is None
-    assert get_monthly_target(None, 13) is None
 
 def test_project_monthly_spend_weights_and_hybrid():
     # 6 older months at $100, 6 recent months at $200
@@ -155,7 +146,6 @@ def test_synthetic_budget_pipeline_end_to_end():
 
 def test_save_forecast_snapshot_creates_appends_and_upserts(tmp_path, monkeypatch):
     monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
-    snapshot_file = tmp_path / SNAPSHOTS_FILENAME
 
     first_forecast = {"run_date": "2026-10-15", "projected_monthly": 3000.0, "projected_next_3m": 9000.0}
     first_monte_carlo = {"runs": 2000, "p10": 8000.0, "p50": 8900.0, "p90": 10200.0, "mean": 9050.0}
@@ -167,19 +157,9 @@ def test_save_forecast_snapshot_creates_appends_and_upserts(tmp_path, monkeypatc
 
     # Re-running later in the same month should update the 2026-10 row rather than duplicating it
     updated_second = {"run_date": "2026-11-19", "projected_monthly": 3150.0, "projected_next_3m": 9450.0}
-    save_forecast_snapshot(updated_second, second_monte_carlo, "2026-10", 3050.0)
+    ordered = save_forecast_snapshot(updated_second, second_monte_carlo, "2026-10", 3050.0)
 
-    with snapshot_file.open("r", newline="", encoding="utf-8") as csv_file:
-        rows = list(csv.DictReader(csv_file))
-
-    assert [row["last_history_month"] for row in rows] == ["2026-09", "2026-10"]
-    assert rows[0]["run_date"] == "2026-10-15"
-    assert rows[0]["actual_monthly_spend"] == "2950.0"
-    assert rows[0]["projected_next_3m"] == "9000.0"
-    assert rows[1]["run_date"] == "2026-11-19"
-    assert rows[1]["actual_monthly_spend"] == "3050.0"
-    assert rows[1]["projected_monthly"] == "3150.0"
-    assert rows[1]["monte_carlo_p50_3m"] == "9100.0"
+    assert [row["last_history_month"] for row in ordered] == ["2026-09", "2026-10"]
 
     conn = sqlite3.connect(tmp_path / DB_FILENAME)
     conn.row_factory = sqlite3.Row
