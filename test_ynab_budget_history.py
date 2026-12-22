@@ -1,6 +1,7 @@
 import datetime
 import random
 import sqlite3
+from types import SimpleNamespace
 import pytest
 import ynab_budget_history
 from ynab_budget_history import (
@@ -10,21 +11,28 @@ from ynab_budget_history import (
     avg_category_misses,
     backfill_forecast_snapshots,
     can_apply_to_ynab,
+    cap_forecasts_with_goals,
     compare_3m_projections,
     currency_to_milliunits,
+    fetch_monthly_income_baseline,
     get_cutoff_month,
     get_latest_month_spend,
     is_monthly_goal,
     load_model_settings,
+    load_spending_goals,
     milliunits_to_currency,
+    monthly_goal_target,
     parse_args,
     project_monthly_spend,
+    round_to_nearest_5,
     run_forecast_snapshot_step,
     save_forecast_snapshot,
     save_model_settings,
+    save_spending_goals,
     shift_month,
     simulate_3m_spend,
     tune_forecast_settings,
+    update_spending_goal,
 )
 
 
@@ -57,6 +65,12 @@ def test_is_monthly_goal():
     assert is_monthly_goal(1, 1) is True
     assert is_monthly_goal(1, 6) is False
     assert is_monthly_goal(13, 1) is False
+
+def test_monthly_goal_target():
+    assert monthly_goal_target(None, 1, 1) is None
+    assert monthly_goal_target(400.0, 1, 1) == 400.0
+    assert monthly_goal_target(1200.0, 1, 6) == 200.0
+    assert monthly_goal_target(7200.0, 13, 1) == 600.0
 
 def test_can_apply_to_ynab():
     assert can_apply_to_ynab(False, today=datetime.date(2027, 1, 1)) is False
@@ -402,16 +416,18 @@ def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, mo
         {"last_history_month": "2026-01", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
         {"last_history_month": "2026-02", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
     ]
-    ordered_early = run_forecast_snapshot_step(rows_by_category, two_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    ordered_early, early_forecast = run_forecast_snapshot_step(rows_by_category, two_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (True, 0.0)
+    assert early_forecast["projected_monthly"] == float(ordered_early[-1]["projected_monthly"])
 
     # With 3 prior snapshots and actuals way above P90, 2026-01 matures, triggers tuning, and adapts weight
     three_prior = two_prior + [
         {"last_history_month": "2026-03", "actual_monthly_spend": "300.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0"},
     ]
-    ordered_adapted = run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    ordered_adapted, adapted_forecast = run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01")[1] > 0.0
     assert float(ordered_adapted[-1]["projected_monthly"]) == 300.0
+    assert adapted_forecast["projected_monthly"] == 300.0
 
 
 def test_run_forecast_snapshot_step_tuning_improvement_gate(tmp_path, monkeypatch):
@@ -466,3 +482,123 @@ def test_model_settings_keeps_month_history(tmp_path, monkeypatch):
     ).fetchall()
     conn.close()
     assert rows == [("2025-10", 1, 0.0), ("2026-04", 0, 0.5)]
+
+
+def test_spending_goals_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    assert load_spending_goals() == []
+
+    first_batch = [
+        {
+            "category_group": "Frequent",
+            "category_name": "Category A",
+            "current_goal": 400.0,
+            "updated_for_month": "2026-12",
+        },
+        {
+            "category_group": "Non-Monthly",
+            "category_name": "Category B",
+            "current_goal": 200.0,
+            "updated_for_month": "2026-12",
+        },
+    ]
+    save_spending_goals(first_batch)
+    assert load_spending_goals() == first_batch
+
+    # Updating one existing goal upserts on composite primary key (category_group, category_name)
+    updated_row = [{**first_batch[0], "current_goal": 390.0, "updated_for_month": "2027-01"}]
+    save_spending_goals(updated_row)
+    assert load_spending_goals() == [updated_row[0], first_batch[1]]
+
+
+def test_fetch_monthly_income_baseline(monkeypatch):
+    def make_txn(amount, category_name="Inflow: Ready to Assign", payee_name="Income", deleted=False, transfer_account_id=None, subtransactions=None):
+        return SimpleNamespace(
+            amount=amount,
+            category_name=category_name,
+            payee_name=payee_name,
+            deleted=deleted,
+            transfer_account_id=transfer_account_id,
+            subtransactions=subtransactions or [],
+        )
+
+    fake_txns = [
+        make_txn(6000000),  # included: $6,000
+        make_txn(1000000, payee_name="Other Payee"),  # excluded payee
+        make_txn(500000, category_name="Groceries"),  # excluded category
+        make_txn(200000, deleted=True),  # excluded deleted
+        make_txn(300000, transfer_account_id="acct-1"),  # excluded transfer
+        make_txn(
+            0,
+            category_name="Split",
+            payee_name="Income",
+            subtransactions=[
+                make_txn(6000000, payee_name=None),  # inherits parent payee -> included: $6,000
+                make_txn(400000, payee_name="Other Payee"),  # excluded payee
+                make_txn(100000, deleted=True),  # excluded deleted
+                make_txn(100000, transfer_account_id="acct-2"),  # excluded transfer
+            ],
+        ),
+    ]
+
+    captured = {}
+
+    class FakeApiClient:
+        def __init__(self, config):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeTransactionsApi:
+        def __init__(self, client):
+            pass
+
+        def get_transactions(self, plan_id, since_date, until_date):
+            captured["args"] = (plan_id, since_date, until_date)
+            return SimpleNamespace(data=SimpleNamespace(transactions=fake_txns))
+
+    monkeypatch.setattr(ynab_budget_history.keyring, "get_password", lambda service, user: "fake-token")
+    monkeypatch.setattr(ynab_budget_history.ynab, "ApiClient", FakeApiClient)
+    monkeypatch.setattr(ynab_budget_history.ynab, "TransactionsApi", FakeTransactionsApi)
+
+    monthly_income = fetch_monthly_income_baseline(2025)
+    assert monthly_income == 1000.0
+    assert captured["args"] == ("last-used", datetime.date(2025, 1, 1), datetime.date(2025, 12, 31))
+
+
+def test_update_spending_goal():
+    assert round_to_nearest_5(10.0) == 10.0
+    assert round_to_nearest_5(2.5) == 0.0
+
+    # Income >= projected spend -> hold
+    assert update_spending_goal(400.0, 380.0, 8000.0, 8000.0, 300.0, 500.0) == (400.0, "hold (within income)")
+    # Within goal -> reduce by max($5, 2.5% rounded to $5)
+    assert update_spending_goal(400.0, 380.0, 7000.0, 8000.0, 300.0, 500.0) == (390.0, "reduce")
+    assert update_spending_goal(100.0, 90.0, 7000.0, 8000.0, 50.0, 200.0) == (95.0, "reduce")
+    assert update_spending_goal(302.0, 250.0, 7000.0, 8000.0, 300.0, 500.0) == (300.0, "reduce")
+    # Over goal -> ease up by max($5, 5% rounded to $5)
+    assert update_spending_goal(400.0, 450.0, 7000.0, 8000.0, 300.0, 500.0) == (420.0, "ease_up")
+    assert update_spending_goal(498.0, 520.0, 7000.0, 8000.0, 300.0, 500.0) == (500.0, "ease_up")
+
+
+def test_cap_forecasts_with_goals():
+    forecast_categories = [
+        {"category_group": "Frequent", "category_name": "Category A", "projected_next_3m": 1500.0},
+        {"category_group": "Frequent", "category_name": "Category B", "projected_next_3m": 900.0},
+        {"category_group": "Bills", "category_name": "Fixed", "projected_next_3m": 2000.0},
+    ]
+    goals_by_key = {
+        ("Frequent", "Category A"): {"current_goal": 400.0},
+        ("Frequent", "Category B"): {"current_goal": 350.0},
+    }
+
+    capped = cap_forecasts_with_goals(forecast_categories, goals_by_key)
+
+    assert capped[0]["projected_next_3m"] == 1200.0  # capped to 3 * $400
+    assert capped[1]["projected_next_3m"] == 900.0   # already below 3 * $350
+    assert capped[2]["projected_next_3m"] == 2000.0  # not opted in
+    assert forecast_categories[0]["projected_next_3m"] == 1500.0  # original unmutated

@@ -16,8 +16,10 @@ MIN_TUNING_IMPROVEMENT_PCT = 0.05
 SIMULATION_RUNS = 10000
 SIMULATION_SEED = 42
 LIVE_UPDATE_START_DATE = datetime.date(2027, 1, 1)
+INCOME_PAYEES = ("Income",)
 EXCLUDED_CATEGORIES = []
 EXCLUDED_GROUPS = ["Internal Master Category", "Credit Card Payments", "Savings Goals"]
+SPENDING_GOAL_CATEGORIES = ["Shopping"]
 
 # YNAB goal cadence codes
 MONTHLY_GOAL_CADENCE = 1
@@ -57,6 +59,17 @@ def currency_to_milliunits(value):
 def is_monthly_goal(goal_cadence, goal_cadence_frequency):
     return goal_cadence == MONTHLY_GOAL_CADENCE and goal_cadence_frequency == 1
 
+def monthly_goal_target(goal_target, goal_cadence, goal_cadence_frequency):
+    if goal_target is None:
+        return None
+    if is_monthly_goal(goal_cadence, goal_cadence_frequency):
+        return goal_target
+    if goal_cadence == MONTHLY_GOAL_CADENCE and goal_cadence_frequency == 6:
+        return round(goal_target / 6.0, 2)
+    if goal_cadence == ANNUAL_GOAL_CADENCE:
+        return round(goal_target / 12.0, 2)
+    return goal_target
+
 def can_apply_to_ynab(apply_flag, today=None):
     if not apply_flag:
         return False
@@ -65,6 +78,29 @@ def can_apply_to_ynab(apply_flag, today=None):
         print(f"Dry run: live YNAB updates are blocked before {LIVE_UPDATE_START_DATE.isoformat()}.")
         return False
     return True
+
+def round_to_nearest_5(amount):
+    return float(round(amount / 5.0) * 5)
+
+def update_spending_goal(current_goal, window_avg_spend, monthly_income, projected_monthly, floor, ceiling):
+    if monthly_income >= projected_monthly:
+        return current_goal, "hold (within income)"
+    if window_avg_spend <= current_goal:
+        step = max(5.0, round_to_nearest_5(current_goal * 0.025))
+        return max(floor, round(current_goal - step, 2)), "reduce"
+    step = max(5.0, round_to_nearest_5(current_goal * 0.05))
+    return min(ceiling, round(current_goal + step, 2)), "ease_up"
+
+def cap_forecasts_with_goals(forecast_categories, goals_by_key):
+    capped = []
+    for row in forecast_categories:
+        goal = goals_by_key.get((row["category_group"], row["category_name"]))
+        if goal is not None:
+            capped_3m = min(row["projected_next_3m"], round(goal["current_goal"] * 3, 2))
+            capped.append({**row, "projected_next_3m": capped_3m})
+        else:
+            capped.append(dict(row))
+    return capped
 
 def get_db_connection():
     OUTPUT_FOLDER.mkdir(exist_ok=True)
@@ -103,6 +139,17 @@ def init_db(conn):
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS spending_goals (
+                category_group TEXT NOT NULL,
+                category_name TEXT NOT NULL,
+                current_goal REAL NOT NULL,
+                updated_for_month TEXT NOT NULL,
+                PRIMARY KEY (category_group, category_name)
+            )
+            """
+        )
 
 def write_db(table_name, rows, conflict_column):
     if not rows:
@@ -110,7 +157,8 @@ def write_db(table_name, rows, conflict_column):
     columns = list(rows[0].keys())
     col_list = ", ".join(columns)
     placeholders = ", ".join(f":{col}" for col in columns)
-    updates = ", ".join(f"{col} = excluded.{col}" for col in columns if col != conflict_column)
+    conflict_cols = [col.strip() for col in conflict_column.split(",")]
+    updates = ", ".join(f"{col} = excluded.{col}" for col in columns if col not in conflict_cols)
     sql = f"""
         INSERT INTO {table_name} ({col_list})
         VALUES ({placeholders})
@@ -166,6 +214,15 @@ def load_model_settings(updated_for_month, updated_at=None):
         )
         return split_by_goal_cadence, recent_weight
     return bool(row["split_by_goal_cadence"]), float(row["recent_weight"])
+
+def load_spending_goals():
+    conn = get_db_connection()
+    rows = conn.execute("SELECT * FROM spending_goals ORDER BY category_group, category_name").fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+def save_spending_goals(rows):
+    write_db("spending_goals", rows, "category_group, category_name")
 
 def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
     # Use recent average for monthly goals (1/1) when cadence splitting is enabled
@@ -378,6 +435,7 @@ def fetch_budget_data(cutoff_month=None):
                             "goal_cadence": category.goal_cadence,
                             "goal_cadence_frequency": category.goal_cadence_frequency,
                             "goal_target_month": category.goal_target_month.isoformat() if category.goal_target_month else None,
+                            "goal_target": milliunits_to_currency(category.goal_target),
                             "goal_under_funded": milliunits_to_currency(category.goal_under_funded),
                             "budgeted": milliunits_to_currency(category.budgeted),
                             "activity": milliunits_to_currency(category.activity),
@@ -397,6 +455,32 @@ def fetch_budget_data(cutoff_month=None):
 def export_budget_history(cutoff_month=None):
     history_rows, _ = fetch_budget_data(cutoff_month=cutoff_month)
     return history_rows
+
+def fetch_monthly_income_baseline(target_year, income_payees=INCOME_PAYEES, plan_id="last-used"):
+    token = keyring.get_password("ynab", "api_token")
+    if not token:
+        raise ValueError("No YNAB token found in Credential Manager (service='ynab', username='api_token').")
+    with ynab.ApiClient(ynab.Configuration(access_token=token)) as api_client:
+        txns = ynab.TransactionsApi(api_client).get_transactions(
+            plan_id,
+            since_date=datetime.date(target_year, 1, 1),
+            until_date=datetime.date(target_year, 12, 31),
+        ).data.transactions
+
+    total = 0.0
+    for txn in txns:
+        if txn.deleted or txn.transfer_account_id:
+            continue
+        if txn.subtransactions:
+            for st in txn.subtransactions:
+                if st.deleted or st.transfer_account_id:
+                    continue
+                if st.category_name == "Inflow: Ready to Assign" and (st.payee_name or txn.payee_name) in income_payees:
+                    total += milliunits_to_currency(st.amount)
+        elif txn.category_name == "Inflow: Ready to Assign" and txn.payee_name in income_payees:
+            total += milliunits_to_currency(txn.amount)
+
+    return round(total / 12.0, 2)
 
 def group_by_category(history_rows):
     rows_by_category = {}
@@ -514,9 +598,10 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, 
         rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split, run_date=run_date
     )
     monte_carlo_summary = monte_carlo_forecast(rows_by_category)
-    return save_forecast_snapshot(
+    ordered_snapshots = save_forecast_snapshot(
         forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
     )
+    return ordered_snapshots, forecast_summary
 
 def backfill_forecast_snapshots(history_rows, start_month):
     """Rebuild monthly forecast snapshots from start_month through the latest closed month."""
@@ -539,7 +624,7 @@ def backfill_forecast_snapshots(history_rows, start_month):
         window_rows = [row for row in history_rows if window_start_str <= row["month"] < as_of_str]
         rows_by_category = group_by_category(window_rows)
         if window_rows and get_latest_month_spend(rows_by_category)[0] == target_month_key:
-            ordered_snapshots = run_forecast_snapshot_step(
+            ordered_snapshots, _ = run_forecast_snapshot_step(
                 rows_by_category, ordered_snapshots, active_split, active_weight, run_date=as_of_str
             )
             active_split, active_weight = load_model_settings(as_of_month.strftime("%Y-%m"))
@@ -755,7 +840,7 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     cutoff_month = shift_month(args.backfill_snapshots, -(MONTHS_TO_FETCH - 1)) if args.backfill_snapshots else None
-    history_rows = export_budget_history(cutoff_month=cutoff_month)
+    history_rows, current_ctx = fetch_budget_data(cutoff_month=cutoff_month)
     if not history_rows:
         print("No completed budget history rows found.")
         raise SystemExit
@@ -770,8 +855,67 @@ def main(argv=None):
         active_split, active_weight = load_model_settings(last_history_month)
         existing_snapshots = load_forecast_snapshots()
         prior_snapshots = [existing_snapshots[m] for m in sorted(existing_snapshots) if m < last_history_month]
-        ordered_snapshots = run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight)
+        ordered_snapshots, forecast_summary = run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight)
         tune_rows = rows_by_category
+
+        target_year = datetime.date.today().year - 1
+        baseline_income = fetch_monthly_income_baseline(target_year)
+        print(
+            f"\nIncome baseline ({target_year}): ${baseline_income:,.2f}/mo | "
+            f"Projected spend: ${forecast_summary['projected_monthly']:,.2f}/mo | "
+            f"Gap: ${baseline_income - forecast_summary['projected_monthly']:+,.2f}/mo"
+        )
+        goals_by_key = {(g["category_group"], g["category_name"]): g for g in load_spending_goals()}
+        projected_by_key = {
+            (c["category_group"], c["category_name"]): c["projected_monthly"]
+            for c in forecast_summary["categories"]
+        }
+        updated_goals = []
+        current_categories = current_ctx["categories"] if current_ctx else []
+        for cat in current_categories:
+            if cat["category_name"] not in SPENDING_GOAL_CATEGORIES:
+                continue
+            key = (cat["category_group"], cat["category_name"])
+            if key not in goals_by_key:
+                seed_goal = monthly_goal_target(cat["goal_target"], cat["goal_cadence"], cat["goal_cadence_frequency"])
+                if not seed_goal or seed_goal <= 0:
+                    continue
+                print(
+                    f"  Goal ({cat['category_group']} / {cat['category_name']}): "
+                    f"seeded at ${seed_goal:,.2f}/mo from YNAB target ({last_history_month})"
+                )
+                updated_goals.append({
+                    "category_group": cat["category_group"],
+                    "category_name": cat["category_name"],
+                    "current_goal": seed_goal,
+                    "updated_for_month": last_history_month,
+                })
+                continue
+            goal = goals_by_key[key]
+            if goal["updated_for_month"] == last_history_month:
+                continue
+            category_rows = rows_by_category.get(key)
+            if not category_rows:
+                continue
+            window_months = 1 if is_monthly_goal(cat["goal_cadence"], cat["goal_cadence_frequency"]) else 3
+            window_rows = category_rows[-window_months:]
+            window_avg_spend = round(sum(row["activity"] * -1 for row in window_rows) / len(window_rows), 2)
+            ceiling = projected_by_key.get(key, goal["current_goal"])
+            new_goal, action = update_spending_goal(
+                goal["current_goal"],
+                window_avg_spend,
+                baseline_income,
+                forecast_summary["projected_monthly"],
+                0.0,
+                ceiling,
+            )
+            print(
+                f"  Goal ({cat['category_group']} / {cat['category_name']}): "
+                f"${goal['current_goal']:,.2f} -> ${new_goal:,.2f} [{action}, {len(window_rows)}m avg ${window_avg_spend:,.2f}/mo]"
+            )
+            updated_goals.append({**goal, "current_goal": new_goal, "updated_for_month": last_history_month})
+        if updated_goals:
+            save_spending_goals(updated_goals)
 
     audit_summary = audit_forecast_snapshots(ordered_snapshots)
     next_month = shift_month(parse_month_arg(ordered_snapshots[-1]["last_history_month"]), 1).strftime("%Y-%m")
