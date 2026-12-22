@@ -11,7 +11,7 @@ A Python pipeline that pulls **18 completed months** of YNAB budget history in a
 | File | Responsibility | Imports |
 | --- | --- | --- |
 | [storage.py](storage.py) | SQLite connection, schema init, and CRUD for `forecast_snapshots`, `model_settings`, and `spending_goals` | stdlib only |
-| [allocator.py](allocator.py) | Goal cadence helpers, live-update date guard, dynamic spending-goal updates, and 3-pass rolling 3-month allocation logic | stdlib only |
+| [allocator.py](allocator.py) | Goal cadence helpers, live-update date guard, dynamic spending-goal updates, 3-pass rolling 3-month allocation logic, and read-only purchase affordability checks | `ynab_client` |
 | [ynab_client.py](ynab_client.py) | Date/currency helpers, YNAB plan fetch, prior-year income baseline fetch, and month category PATCH writes | stdlib, `keyring`, `ynab` |
 | [forecast.py](forecast.py) | Category projections, Monte Carlo bootstrap simulation, snapshot auditing, backfill replay, and closed-loop tuning | `storage`, `allocator`, `ynab_client` |
 | [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_args()`, `main()`) wiring the pipeline together | all four modules |
@@ -39,6 +39,7 @@ Common commands (run from `ynab-forecast-pipeline/`):
 python ynab_budget_history.py                              # Run full pipeline (dry-run allocation preview)
 python ynab_budget_history.py --apply                      # Apply allocation updates (blocked before 2027-01-01)
 python ynab_budget_history.py --backfill-snapshots 2025-10 # Rebuild snapshots from YYYY-MM
+python ynab_budget_history.py --check-purchase Shopping 600 # Read-only affordability check
 python -m pytest --verbose                                 # Run all unit tests
 ```
 
