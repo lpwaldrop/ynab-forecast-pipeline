@@ -1,8 +1,21 @@
 # YNAB Forecast Pipeline
 
-A Python pipeline that pulls **18 completed months** of YNAB budget history in a single API call, forecasts 3-month category spending with Monte Carlo risk ranges, and logs closed-month snapshots into SQLite for ongoing auditing and closed-loop auto-tuning.
+A Python pipeline that pulls **18 completed months** of YNAB budget history in a single API call, forecasts 3-month category spending with Monte Carlo risk ranges, logs closed-month snapshots into SQLite for ongoing auditing and closed-loop auto-tuning, compares projected spend against the prior year's income baseline, and computes a rolling 3-month budget allocation preview (dry-run by default).
 
 > **Why this exists:** When you cover overspending in YNAB, YNAB resets `goal_overall_left` to `0`, hiding chronic under-targeting. Analyzing 18 completed months of actual `activity` produces realistic 3-month spending projections per category, tracked and tuned over time in SQLite.
+
+---
+
+## Module Layout
+
+| File | Responsibility | Imports |
+| --- | --- | --- |
+| [storage.py](storage.py) | SQLite connection, schema init, and CRUD for `forecast_snapshots`, `model_settings`, and `spending_goals` | stdlib only |
+| [allocator.py](allocator.py) | Goal cadence helpers, live-update date guard, dynamic spending-goal updates, and 3-pass rolling 3-month allocation logic | stdlib only |
+| [ynab_client.py](ynab_client.py) | Date/currency helpers, YNAB plan fetch, prior-year income baseline fetch, and month category PATCH writes | stdlib, `keyring`, `ynab` |
+| [forecast.py](forecast.py) | Category projections, Monte Carlo bootstrap simulation, snapshot auditing, backfill replay, and closed-loop tuning | `storage`, `allocator`, `ynab_client` |
+| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_args()`, `main()`) wiring the pipeline together | all four modules |
+| [test_ynab_budget_history.py](test_ynab_budget_history.py) | Unit and synthetic end-to-end tests | all modules |
 
 ---
 
@@ -33,60 +46,102 @@ python -m pytest --verbose                                 # Run all unit tests
 
 ## Configuration Constants
 
-Defined at the top of [ynab_budget_history.py](ynab_budget_history.py):
-
-| Constant | Default | Purpose |
-| --- | --- | --- |
-| `MONTHS_TO_FETCH` | `18` | Completed historical months to fetch |
-| `RECENT_MONTHS` | `6` | Window size for recent-spending average |
-| `TUNING_RECENT_WEIGHTS` | `(0.0, 0.25, 0.5, 0.75, 1.0)` | Candidate weights tested by `tune_forecast_settings()` |
-| `TUNING_CADENCE_OPTIONS` | `(False, True)` | Cadence-split options tested during tuning |
-| `MIN_TUNING_IMPROVEMENT_PCT` | `0.05` | Minimum relative `avg_total_miss` improvement (5%) required to switch model settings |
-| `SIMULATION_RUNS` / `SIMULATION_SEED` | `10000` / `42` | Reproducible bootstrap Monte Carlo simulation settings |
-| `LIVE_UPDATE_START_DATE` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
-| `INCOME_PAYEES` | `("Income",)` | Payee names counted toward the prior-year monthly income baseline |
-| `EXCLUDED_CATEGORIES` | `[]` | Manual list of volatile/outlier category names to skip |
-| `SPENDING_GOAL_CATEGORIES` | `["Shopping"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
-| `EXCLUDED_GROUPS` | `["Internal Master Category", "Credit Card Payments", "Savings Goals"]` | Groups excluded from spending analysis |
+| Constant | Module | Default | Purpose |
+| --- | --- | --- | --- |
+| `MONTHS_TO_FETCH` | `ynab_client.py` | `18` | Completed historical months to fetch |
+| `INCOME_PAYEES` | `ynab_client.py` | `("Income",)` | Payee names counted toward the prior-year monthly income baseline |
+| `EXCLUDED_CATEGORIES` | `ynab_client.py` | `[]` | Manual list of volatile/outlier category names to skip |
+| `EXCLUDED_GROUPS` | `ynab_client.py` | `["Internal Master Category", "Credit Card Payments", "Savings Goals"]` | Groups excluded from spending analysis |
+| `RECENT_MONTHS` | `forecast.py` | `6` | Window size for recent-spending average |
+| `TUNING_RECENT_WEIGHTS` | `forecast.py` | `(0.0, 0.25, 0.5, 0.75, 1.0)` | Candidate weights tested by `tune_forecast_settings()` |
+| `TUNING_CADENCE_OPTIONS` | `forecast.py` | `(False, True)` | Cadence-split options tested during tuning |
+| `MIN_TUNING_IMPROVEMENT_PCT` | `forecast.py` | `0.05` | Minimum relative `avg_total_miss` improvement (5%) required to switch model settings |
+| `SIMULATION_RUNS` / `SIMULATION_SEED` | `forecast.py` | `10000` / `42` | Reproducible bootstrap Monte Carlo simulation settings |
+| `LIVE_UPDATE_START_DATE` | `allocator.py` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
+| `MONTHLY_GOAL_CADENCE` / `ANNUAL_GOAL_CADENCE` | `allocator.py` | `1` / `13` | YNAB cadence codes (`1/1` = monthly, `1/6` = semi-annual, `13/1` = annual) |
+| `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
+| `OUTPUT_FOLDER` / `DB_FILENAME` | `storage.py` | `outputs/` / `ynab_forecast.db` | SQLite database location |
 
 ---
 
 ## How YNAB Data Is Handled
 
-- **Single API call:** `PlansApi.get_plan_by_id("last-used")` fetches all months, categories, and groups in 1 request (YNAB limit: 200 req/hr).
-- **Milliunits to dollars:** `milliunits_to_currency()` divides YNAB milliunits (`1000` = `$1.00`) by `1000.0` and rounds to 2 decimals.
+- **Single plan fetch + 1 income fetch:** `PlansApi.get_plan_by_id("last-used")` fetches all months, categories, and groups in 1 request; `TransactionsApi.get_transactions()` adds 1 request on normal runs for the prior-year income baseline (YNAB limit: 200 req/hr).
+- **Milliunits to dollars:** `milliunits_to_currency()` divides YNAB milliunits (`1000` = `$1.00`) by `1000.0` and rounds to 2 decimals; `currency_to_milliunits()` reverses it with `round(value * 1000)`.
 - **Sign convention:** Spending is negative in YNAB. Flipping with `activity * -1` (rather than `abs()`) turns spending positive while preserving refunds/reimbursements as reductions.
-- **Category groups:** `get_plan_by_id` leaves monthly `category_group_name` blank, so the script builds a `group_names` lookup dict from `plan.category_groups`.
+- **Category groups:** `get_plan_by_id` leaves monthly `category_group_name` blank, so `ynab_client.py` builds a `group_names` lookup dict from `plan.category_groups`.
 - **Exclusions:** Skips `deleted`/`hidden` categories, `Internal Master Category` (income), `Credit Card Payments` (already counted at purchase time), `Savings Goals` (non-monthly buckets), and `EXCLUDED_CATEGORIES`.
 - **Date format:** `"month"` keeps YNAB's `YYYY-MM-01` format for downstream SQL/BI parsing; snapshot keys use `YYYY-MM`.
+
+### YNAB SDK (`ynab==5.0.0`) & Windows Notes
+
+- `goal_target_date` is always `None` on read — use `goal_target_month`.
+- `category.id` is a `UUID` — convert with `str(category.id)`.
+- `plan.categories` is flat (not nested under `group.categories`).
+- `SaveMonthCategory` accepts only `budgeted` (integer milliunits), wrapped in `PatchMonthCategoryWrapper`.
+- `keyring.get_password("ynab", "api_token")` fails inside restricted sandboxes on Windows (`CredRead` WinError 5); live API runs need Credential Manager/network access, while `pytest` and pure Python/SQLite checks run offline.
 
 ---
 
 ## Pipeline Overview
 
-Running `python ynab_budget_history.py` executes these steps in order (stopping early if `history_rows` is empty). With `--backfill-snapshots YYYY-MM`, `backfill_forecast_snapshots()` replays step 5 month by month before running steps 6–7.
+Running `python ynab_budget_history.py` executes these steps in order (stopping early if `history_rows` is empty). With `--backfill-snapshots YYYY-MM`, `backfill_forecast_snapshots()` replays step 5 month by month before running steps 6–7 (steps 8–9 are skipped during backfill).
 
-| # | Function(s) | What It Does |
+| # | Module & Function(s) | What It Does |
 | --- | --- | --- |
-| 1 | `fetch_budget_data()` / `export_budget_history()` | Reads token from `keyring`, fetches the full plan in one call, returns `(history_rows, current_month_context)` (including `goal_cadence_frequency` and `goal_target_month`); `export_budget_history()` wraps it to return just `history_rows`. |
-| 2 | `group_by_category()` | Groups flat monthly rows into a dict keyed by `(category_group, category_name)`. |
-| 3 | `forecast_next_3_months()` | Applies `project_monthly_spend()` (using `is_monthly_goal()` to distinguish `1/1` from `1/6`) to all 18 months for active categories, multiplies by 3 for `projected_next_3m`, and returns totals plus per-category `categories` rows. |
-| 4 | `monte_carlo_forecast()` | Runs `simulate_3m_spend()` (`10,000` bootstrap draws of 3 monthly spends per category) and computes `P10` / `P50` / `P90` totals. |
-| 5 | `run_forecast_snapshot_step()` / `save_forecast_snapshot()` | Totals the latest closed month's spend (`get_latest_month_spend()`), audits prior snapshots, switches model settings if tuning beats baseline `avg_total_miss` by ≥ 5%, runs steps 3–4, and upserts one row keyed by `last_history_month` in SQLite. |
-| 6 | `audit_forecast_snapshots()` | Immediately scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, bias, win rate) and scores matured 3-month windows against `projected_next_3m` and `[P10, P90]`. |
-| 7 | `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (≥12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). |
-| 8 | `fetch_monthly_income_baseline()` / `monthly_goal_target()` / `update_spending_goal()` / `cap_forecasts_with_goals()` | On normal runs (skipped on `--backfill-snapshots`), compares prior-year monthly income against projected spend, seeds missing `SPENDING_GOAL_CATEGORIES` from YNAB's live `goal_target` (normalized to monthly), updates goals not yet updated for the latest closed month (`floor = $0`, `ceiling = projected_monthly`, `1m` window for `1/1`, `3m` for `1/6` & `13/1`), and exposes `cap_forecasts_with_goals()` for downstream allocation without mutating forecasts or snapshots. |
-| 9 | `plan_monthly_allocation()` / `print_allocation_preview()` / `apply_monthly_allocation()` | Computes a 3-pass rolling 3-month allocation from goal-capped forecasts (Pass 1 trims Monthly `1/1` only down to `$0` balance; Pass 2a covers negative balances; Pass 2b tops up in display order and leaves surplus in *Ready to Assign*), prints the dry-run preview, and PATCHes YNAB only when `--apply` is passed on/after `LIVE_UPDATE_START_DATE`. |
+| 1 | `ynab_client`: `fetch_budget_data()` / `export_budget_history()` | Reads token from `keyring`, fetches the full plan in one call, returns `(history_rows, current_month_context)` (including `goal_cadence_frequency`, `goal_target_month`, and `goal_target`); `export_budget_history()` wraps it to return just `history_rows`. |
+| 2 | `forecast`: `group_by_category()` | Groups flat monthly rows into a dict keyed by `(category_group, category_name)`. |
+| 3 | `forecast`: `forecast_next_3_months()` | Applies `project_monthly_spend()` (using `is_monthly_goal()` to distinguish `1/1` from `1/6`) to all 18 months for active categories, multiplies by 3 for `projected_next_3m`, and returns totals plus per-category `categories` rows. |
+| 4 | `forecast`: `monte_carlo_forecast()` | Runs `simulate_3m_spend()` (`10,000` bootstrap draws of 3 monthly spends per category) and computes `P10` / `P50` / `P90` totals. |
+| 5 | `forecast` / `storage`: `run_forecast_snapshot_step()` / `save_forecast_snapshot()` | Totals the latest closed month's spend (`get_latest_month_spend()`), audits prior snapshots, switches model settings if tuning beats baseline `avg_total_miss` by >= 5%, runs steps 3–4, and upserts one row keyed by `last_history_month` in SQLite. |
+| 6 | `forecast`: `audit_forecast_snapshots()` | Immediately scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, bias, win rate) and scores matured 3-month windows against `projected_next_3m` and `[P10, P90]`. |
+| 7 | `forecast`: `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (>= 12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). |
+| 8 | `ynab_client` / `allocator`: `fetch_monthly_income_baseline()` / `monthly_goal_target()` / `update_spending_goal()` / `cap_forecasts_with_goals()` | Compares prior-year monthly income against projected spend, seeds missing `SPENDING_GOAL_CATEGORIES` from YNAB's live `goal_target` (normalized to monthly), updates goals not yet updated for the latest closed month, and passes a goal-capped copy of forecasts downstream without mutating forecasts or snapshots. |
+| 9 | `allocator` / `ynab_client`: `plan_monthly_allocation()` / `print_allocation_preview()` / `apply_monthly_allocation()` | Computes a 3-pass rolling 3-month allocation from goal-capped forecasts, prints the dry-run preview, and PATCHes YNAB only when `--apply` is passed on/after `LIVE_UPDATE_START_DATE`. |
 
 > **Why `total_summary["p90"] < sum(category p90_3m)`:** `simulate_3m_spend()` sums categories by matching run index `i` before sorting totals. In any simulated quarter, some categories spike while others stay quiet.
+
+### Income Baseline & Spending-Goal Rules
+
+- **Income baseline:** Fetches the previous completed calendar year (`YYYY-01-01`–`YYYY-12-31`) via `TransactionsApi.get_transactions()`, keeps inflows categorized to `"Inflow: Ready to Assign"` whose payee (or parent payee for split subtransactions) is in `INCOME_PAYEES`, skips deleted entries and transfers, and divides by `12`.
+- **Opt-in scope:** Only opt in discretionary categories via `SPENDING_GOAL_CATEGORIES` — never auto-squeeze fixed bills, `DEBT` categories, medical expenses, or irregular repairs.
+- **Adaptive goal rule** (`floor = $0.00`, `ceiling = projected_monthly`, `1m` average window for `1/1`, `3m` for `1/6` and `13/1`):
+
+| Situation | Example (goal: `$400/mo`) | Next Month's Goal |
+| --- | --- | --- |
+| **Income < Projected Spend** | `window_avg_spend <= $400` (e.g., `$380`) | **Reduce** -> `$390` (`-2.5%`, nearest `$5`, min `-$5`, down to `floor`) |
+| **Income < Projected Spend** | `window_avg_spend > $400` (e.g., `$450`) | **Ease up** -> `$420` (`+5%`, min `+$5`, up to `ceiling`) |
+| **Income >= Projected Spend** | Any spend | **Hold** *(already within income)* |
+
+- **Edge cases:**
+  - `spending_goals` updates only when `updated_for_month != last_history_month` (prevents double-updates on same-month re-runs).
+  - An empty `spending_goals` table is valid; the income gap still prints.
+  - Categories with fewer than `window_months` closed rows average whichever rows exist.
+  - `cap_forecasts_with_goals()` returns a capped copy (`min(projected_next_3m, 3 * current_goal)`) so `forecast_summary["categories"]` and `forecast_snapshots` stay truthful and saved cash stays in *Ready to Assign*.
+
+### Rolling 3-Month Allocation Rules
+
+- `rollover = round(balance - budgeted - activity, 2)`
+- `desired_budgeted = round(projected_next_3m - rollover, 2)`
+- `min_budgeted = round(-(rollover + activity), 2)` *(keeps resulting `balance >= $0.00`)*
+- **Pass 1 (Trim Monthly `1/1` only):** Negative `budgeted` is allowed down to `min_budgeted` (`balance >= $0.00`). Annual (`13/1`) and Semi-annual (`1/6`) are never auto-trimmed.
+- **Pass 2a (Cover negative balances first):** Funds any `balance < 0` from `pool` until `balance == 0`, tracking `added_in_2a`.
+- **Pass 2b (Top up in YNAB display order until `pool == 0`):** Non-Dec Annual (`13/1`, `month != 12`) and Semi-annual (`1/6`) use `max(0.0, goal_under_funded - added_in_2a)`; Monthly (`1/1`) and Dec Annual (`13/1`, `month == 12`) use `max(0.0, desired_budgeted - new_budgeted)`. Any surplus stays in *Ready to Assign*.
+- **YNAB write:** `CategoriesApi.update_month_category()` PATCHes only rows where `new_budgeted != old_budgeted`.
+
+| Case | `rollover` | `old_bud` | `activity` | `old_bal` | `proj_3m` | `desired_bud` | `min_bud` | `new_bud` | `new_bal` | Freed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A** (no spend) | `$900` | `$200` | `$0` | `$1,100` | `$600` | `-$300` | `-$900` | **`-$300`** | `$600` | `+$500` |
+| **B** (small spend) | `$900` | `$200` | `-$50` | `$1,050` | `$600` | `-$300` | `-$850` | **`-$300`** | `$550` | `+$500` |
+| **C** (hits floor) | `$400` | `$300` | `-$500` | `$200` | `$100` | `-$300` | **`+$100`** | **`+$100`** | **`$0.00`** | `+$200` |
 
 ### Quick Self-Checks (No API Call Required)
 
 ```powershell
-python -c "from ynab_budget_history import get_cutoff_month; print(get_cutoff_month(18))"
-python -c "from ynab_budget_history import milliunits_to_currency; print(milliunits_to_currency(-45670))"
-python -c "from ynab_budget_history import project_monthly_spend; r = [{'activity': -100.0, 'goal_cadence': 13}]*6 + [{'activity': -200.0, 'goal_cadence': 13}]*6; print(project_monthly_spend(r, 0.0, True), project_monthly_spend(r, 1.0, False))"
-python -c "from ynab_budget_history import simulate_3m_spend; g = {('A','Fixed'): [{'activity': -100.0}]*6, ('B','Spiky'): [{'activity': -100.0}]*5 + [{'activity': -500.0}]}; print(simulate_3m_spend(g, runs=500, seed=42))"
+python -c "from ynab_client import get_cutoff_month; print(get_cutoff_month(18))"
+python -c "from ynab_client import milliunits_to_currency; print(milliunits_to_currency(-45670))"
+python -c "from forecast import project_monthly_spend; r = [{'activity': -100.0, 'goal_cadence': 13, 'goal_cadence_frequency': 1}]*6 + [{'activity': -200.0, 'goal_cadence': 13, 'goal_cadence_frequency': 1}]*6; print(project_monthly_spend(r, 0.0, True), project_monthly_spend(r, 1.0, False))"
+python -c "from forecast import simulate_3m_spend; g = {('A','Fixed'): [{'activity': -100.0}]*6, ('B','Spiky'): [{'activity': -100.0}]*5 + [{'activity': -500.0}]}; print(simulate_3m_spend(g, runs=500, seed=42))"
 ```
 
 ---
@@ -161,9 +216,9 @@ Forecast tuning (pending next closed snapshot):
 | `2026-11-17` (+ Monte Carlo) | Monte Carlo (2,000 runs): `P10` **-15%** / `P90` **+19%** relative to `P50` | **+2.1%** vs. Monte Carlo `P50` |
 
 - **Data cleaning beat model complexity:** Filtering hidden/retired categories, outliers, income (`Internal Master Category`), and `Credit Card Payments` cut mean backtest error by **64%**.
-- **Simple cadence-hybrid model won:** For budgets heavy in annual/irregular goals, long-term `15m Avg` reduced mean error by **22%** vs. `6m Avg` and outperformed `70/30` blends and same-3m-last-year. Pairing full history for annual/irregular categories with the 6-month average for monthly goals (`goal_cadence == 1`) outperformed pure `6m Avg` across every walk-forward season.
+- **Simple cadence-hybrid model won:** For budgets heavy in annual/irregular goals, long-term `15m Avg` reduced mean error by **22%** vs. `6m Avg` and outperformed `70/30` blends and same-3m-last-year. Pairing full history for annual/irregular categories with the 6-month average for monthly goals (`1/1`) outperformed pure `6m Avg` across every walk-forward season.
 - **Two complementary signals:** Use the 18-month average for setting baseline goal targets, and watch the 6-month average in tooltips to spot steady upward drift.
-- **2025-10 to 2026-11 backfill insight (14 snapshots, 11 matured quarters):** `P10–P90` hit `45%` (`5/11`) during 2026's spending shift (latest 2 quarters hit `2/2`). Closed-loop tuning converged on `(split=True, weight=0.5)` going into 2027, cutting 3-month error by **11%** vs. Monte Carlo `P50` (winning `9/11` quarters).
+- **2025-10 to 2026-11 backfill insight (14 snapshots, 11 matured quarters):** `P10–P90` hit `45%` (`5/11`) during 2026's spending shift. After adding the 5% tuning improvement gate and `10,000` Monte Carlo runs, closed-loop tuning settled on `(split=False, weight=0.5)` going into 2027, cutting 3-month error by **14.2%** vs. Monte Carlo `P50` (winning `9/11` quarters).
 
 ---
 
@@ -175,26 +230,30 @@ Forecast tuning (pending next closed snapshot):
 - [x] Retired `plotly`, `plot_category_summary()`, `summarize_categories()`, `get_monthly_target()`, `backtest_last_3_months()`, `walk_forward_validate_3m()`, `write_csv()`, and all legacy CSV/HTML exports.
 - [x] Returned per-category 3-month projections (`categories`) from `forecast_next_3_months()` in memory for downstream allocation.
 
-### Next: Cadence Audit & Annual Target Reset
-
-Audit category spending patterns and automate the start-of-year target reset (independent of monthly rolling assignments; annual Dec 1 targets support the year-end sweep into retirement/HSA):
-
-- [ ] Preserve `category_id` and current-month `goal_target` / `goal_target_date` / `goal_cadence` / `goal_type` from the single `get_plan_by_id("last-used")` response.
-- [ ] Build a read-only cadence audit for the completed calendar year showing current cadence, `goal_target_date`, active months (out of 12), min/avg/max monthly spend, peak ratio (`max / avg`), and old vs. proposed target (flagging `$0`-spend categories and loan-paired `DEBT` categories).
-- [ ] Review audit results to refine cadence classifications (e.g., seasonal utilities → Annual, steady ongoing expenses → Monthly) and finalize the monthly reset window.
-- [ ] Add an opt-in YNAB apply step using `CategoriesApi.update_category()` (`PATCH /v1/plans/{plan_id}/categories/{category_id}`) with a dry-run preview by default.
-
-### Follow-Up: Rolling 3-Month Budget Allocator
+### Completed: Rolling 3-Month Budget Allocator
 
 Use the per-category 3-month projection to fund a rolling 3-month balance target inside the current YNAB budget month:
 
-- [ ] Carry current-month `balance`, `budgeted`, `activity`, `to_be_budgeted`, and YNAB display order from `get_plan_by_id("last-used")`.
-- [ ] Build a pure allocation planner (`rollover = balance - budgeted - activity`, `new_budgeted = projected_next_3m - rollover`) with two passes: trim overfunded monthly categories first (top-up only for annual `goal_cadence == 13`), then cover negative balances and top up in YNAB display order from *Ready to Assign* (leaving surplus in *Ready to Assign*).
-- [ ] Add an opt-in YNAB apply step using `CategoriesApi.update_month_category()` (`PATCH /v1/plans/{plan_id}/months/{month}/categories/{category_id}`) with a dry-run preview by default.
+- [x] Carry current-month `category_id`, `goal_target`, `goal_target_month`, `goal_cadence`, `goal_cadence_frequency`, `goal_type`, `goal_under_funded`, `balance`, `budgeted`, `activity`, `to_be_budgeted`, and YNAB display order from `get_plan_by_id("last-used")`.
+- [x] Build a pure 3-pass allocation planner (`plan_monthly_allocation()`): trim Monthly (`1/1`) only down to `$0.00` balance floor, cover negative balances first, then top up in YNAB display order (non-Dec `13/1` and `1/6` follow `goal_under_funded`; surplus stays in *Ready to Assign*).
+- [x] Add an opt-in YNAB apply step using `CategoriesApi.update_month_category()` (`PATCH /v1/plans/{plan_id}/months/{month}/categories/{category_id}`) with a dry-run preview by default and `LIVE_UPDATE_START_DATE` guard (`2027-01-01`).
+
+### Completed: Module Split Refactor
+
+- [x] Split `ynab_budget_history.py` into plain-function modules (`storage.py`, `allocator.py`, `ynab_client.py`, `forecast.py`, thin CLI `ynab_budget_history.py`) with zero behavior change.
+
+### Deferred: Annual Target Reset (`--reset-targets`)
+
+Automate the start-of-year target reset (independent of monthly rolling assignments; annual Dec 1 targets support year-end sweeps):
+
+- [ ] Build a read-only cadence audit for the completed calendar year showing current cadence, `goal_target_month`, active months (out of 12), min/avg/max monthly spend, peak ratio (`max / avg`), and old vs. proposed target (flagging `$0`-spend and loan-paired `DEBT` categories).
+- [ ] Add an opt-in `--reset-targets` YNAB apply step using `CategoriesApi.update_category()` (`PATCH /v1/plans/{plan_id}/categories/{category_id}`) with a dry-run preview by default.
+- Design notes: round up to nearest `$10`; Dec Annual (`13/1`) uses full 12m spend; Semi-annual (`1/6`) uses `12m / 2`; skip non-Dec Annual, Monthly (`1/1`), `DEBT`, and goal-less categories; omit `goal_frequency` and `goal_target_date` in `SaveCategory`.
 
 ### Forecast Accuracy & Optional Extensions
 
-- [x] **Monthly snapshot archive, auditing, and closed-loop auto-tuning:** One row per closed `last_history_month`, immediate + 3-month grading, and automatic `(split_by_goal_cadence, recent_weight)` tuning.
+- [x] **Monthly snapshot archive, auditing, and closed-loop auto-tuning:** One row per closed `last_history_month`, immediate + 3-month grading, and automatic `(split_by_goal_cadence, recent_weight)` tuning with a 5% improvement gate.
+- [ ] **Dynamic predictions for irregular annual/semi-annual goals:** Replace static manual review as more years of spending history accumulate.
 - [ ] **Historical Monte Carlo check:** Evaluate `simulate_3m_spend()` (`P10` / `P50` / `P90`) inside rolling walk-forward windows so calibration doesn't wait 3 months per snapshot.
 - [ ] **Recency decay:** Pass recency `weights=...` into `rng.choices(monthly_spends, weights=..., k=3)` inside `simulate_3m_spend()` so older spending regimes fade smoothly.
 - [ ] **Minor cleanup (later):** Format `audit_forecast_snapshots()` currency with `,.2f` and `"Actual - forecast"` wording (matching `tune_forecast_settings()`); optionally fold `pytest.ini` into `pyproject.toml`.
@@ -205,7 +264,7 @@ Use the per-category 3-month projection to fund a rolling 3-month balance target
 
 Plain-English topics to review end-to-end later:
 
-1. **Simple averages + cadence split (`RECENT_WEIGHT`, `SPLIT_BY_GOAL_CADENCE`):** Why monthly bills use 6m while annual/irregular categories use 18m.
+1. **Simple averages + cadence split (`recent_weight`, `split_by_goal_cadence`):** Why monthly bills use 6m while annual/irregular categories use 18m.
 2. **Multiple walk-forward windows (`9m` / `12m` / `15m`):** Avoiding overfitting to one lucky or unlucky quarter.
 3. **Error metrics:** `avg_total_miss` (overall budget accuracy), `avg_category_miss` (catches canceling errors), `median_category_miss` (typical category, outlier-resistant), and `bias` (systematic over/under-forecasting).
 4. **Monte Carlo (`simulate_3m_spend`, `P10 / P50 / P90`):** Why 10,000 random 3-month draws capture realistic ranges without assuming a bell curve.

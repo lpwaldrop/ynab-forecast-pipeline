@@ -3,38 +3,46 @@ import random
 import sqlite3
 from types import SimpleNamespace
 import pytest
-import ynab_budget_history
-from ynab_budget_history import (
-    DB_FILENAME,
-    MONTHS_TO_FETCH,
-    apply_monthly_allocation,
+import forecast
+import storage
+import ynab_client
+from allocator import (
+    can_apply_to_ynab,
+    cap_forecasts_with_goals,
+    is_monthly_goal,
+    monthly_goal_target,
+    plan_monthly_allocation,
+    round_to_nearest_5,
+    update_spending_goal,
+)
+from forecast import (
     audit_forecast_snapshots,
     avg_category_misses,
     backfill_forecast_snapshots,
-    can_apply_to_ynab,
-    cap_forecasts_with_goals,
     compare_3m_projections,
-    currency_to_milliunits,
-    fetch_monthly_income_baseline,
-    get_cutoff_month,
     get_latest_month_spend,
-    is_monthly_goal,
+    project_monthly_spend,
+    run_forecast_snapshot_step,
+    simulate_3m_spend,
+    tune_forecast_settings,
+)
+from storage import (
+    DB_FILENAME,
     load_model_settings,
     load_spending_goals,
-    milliunits_to_currency,
-    monthly_goal_target,
-    parse_args,
-    plan_monthly_allocation,
-    project_monthly_spend,
-    round_to_nearest_5,
-    run_forecast_snapshot_step,
     save_forecast_snapshot,
     save_model_settings,
     save_spending_goals,
+)
+from ynab_budget_history import parse_args
+from ynab_client import (
+    MONTHS_TO_FETCH,
+    apply_monthly_allocation,
+    currency_to_milliunits,
+    fetch_monthly_income_baseline,
+    get_cutoff_month,
+    milliunits_to_currency,
     shift_month,
-    simulate_3m_spend,
-    tune_forecast_settings,
-    update_spending_goal,
 )
 
 
@@ -188,7 +196,7 @@ def test_synthetic_budget_pipeline_end_to_end():
 
 
 def test_save_forecast_snapshot_creates_appends_and_upserts(tmp_path, monkeypatch):
-    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
 
     first_forecast = {"run_date": "2026-10-15", "projected_monthly": 3000.0, "projected_next_3m": 9000.0}
     first_monte_carlo = {"runs": 2000, "p10": 8000.0, "p50": 8900.0, "p90": 10200.0, "mean": 9050.0}
@@ -315,7 +323,7 @@ def test_shift_month_and_get_cutoff_month():
 
 
 def test_backfill_forecast_snapshots_rebuilds_from_start_month(tmp_path, monkeypatch):
-    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
 
     # Build 14 months (2024-11 through 2025-12) so 2025-10 has 12m history and 2025-12 has 14m
     history_rows = []
@@ -406,7 +414,7 @@ def test_audit_matured_3m_snapshots():
 
 
 def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, monkeypatch):
-    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
 
     # Step up non-monthly category from $100 to $300 in the recent 6m so recent_weight=1.0 beats 0.0
     rows_by_category = {
@@ -433,7 +441,7 @@ def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, mo
 
 
 def test_run_forecast_snapshot_step_tuning_improvement_gate(tmp_path, monkeypatch):
-    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
     rows_by_category = {("Non-Monthly", "Projects"): make_rows([-100.0] * 18, goal_cadence=13)}
     three_prior = [
         {"last_history_month": f"2026-0{m}", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0"}
@@ -448,17 +456,17 @@ def test_run_forecast_snapshot_step_tuning_improvement_gate(tmp_path, monkeypatc
         }
 
     # Zero baseline miss -> stays on active settings (no division by zero)
-    monkeypatch.setattr(ynab_budget_history, "tune_forecast_settings", fake_tuning(0.0, 10.0))
+    monkeypatch.setattr(forecast, "tune_forecast_settings", fake_tuning(0.0, 10.0))
     run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (True, 0.0)
 
     # Below 5% improvement (4.9%) -> stays on active settings
-    monkeypatch.setattr(ynab_budget_history, "tune_forecast_settings", fake_tuning(100.0, 4.9))
+    monkeypatch.setattr(forecast, "tune_forecast_settings", fake_tuning(100.0, 4.9))
     run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (True, 0.0)
 
     # At exactly 5% improvement -> switches to best settings
-    monkeypatch.setattr(ynab_budget_history, "tune_forecast_settings", fake_tuning(100.0, 5.0))
+    monkeypatch.setattr(forecast, "tune_forecast_settings", fake_tuning(100.0, 5.0))
     run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (False, 0.75)
 
@@ -475,7 +483,7 @@ def test_parse_args_backfill_validation():
 
 
 def test_model_settings_keeps_month_history(tmp_path, monkeypatch):
-    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
     assert load_model_settings("2025-10") == (True, 0.0)
 
     save_model_settings(False, 0.5, "2026-04", updated_at="2026-05-01")
@@ -490,7 +498,7 @@ def test_model_settings_keeps_month_history(tmp_path, monkeypatch):
 
 
 def test_spending_goals_round_trip(tmp_path, monkeypatch):
-    monkeypatch.setattr(ynab_budget_history, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
     assert load_spending_goals() == []
 
     first_batch = [
@@ -566,9 +574,9 @@ def test_fetch_monthly_income_baseline(monkeypatch):
             captured["args"] = (plan_id, since_date, until_date)
             return SimpleNamespace(data=SimpleNamespace(transactions=fake_txns))
 
-    monkeypatch.setattr(ynab_budget_history.keyring, "get_password", lambda service, user: "fake-token")
-    monkeypatch.setattr(ynab_budget_history.ynab, "ApiClient", FakeApiClient)
-    monkeypatch.setattr(ynab_budget_history.ynab, "TransactionsApi", FakeTransactionsApi)
+    monkeypatch.setattr(ynab_client.keyring, "get_password", lambda service, user: "fake-token")
+    monkeypatch.setattr(ynab_client.ynab, "ApiClient", FakeApiClient)
+    monkeypatch.setattr(ynab_client.ynab, "TransactionsApi", FakeTransactionsApi)
 
     monthly_income = fetch_monthly_income_baseline(2025)
     assert monthly_income == 1000.0
@@ -728,9 +736,9 @@ def test_apply_monthly_allocation(monkeypatch):
         def update_month_category(self, plan_id, month, category_id, data):
             calls.append((plan_id, month, category_id, data.category.budgeted))
 
-    monkeypatch.setattr(ynab_budget_history.keyring, "get_password", lambda service, user: "fake-token")
-    monkeypatch.setattr(ynab_budget_history.ynab, "ApiClient", FakeApiClient)
-    monkeypatch.setattr(ynab_budget_history.ynab, "CategoriesApi", FakeCategoriesApi)
+    monkeypatch.setattr(ynab_client.keyring, "get_password", lambda service, user: "fake-token")
+    monkeypatch.setattr(ynab_client.ynab, "ApiClient", FakeApiClient)
+    monkeypatch.setattr(ynab_client.ynab, "CategoriesApi", FakeCategoriesApi)
 
     allocation_plan = [
         {"category_id": "cat-1", "old_budgeted": 200.0, "new_budgeted": -300.0},
