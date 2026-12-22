@@ -1,4 +1,7 @@
 import datetime
+import math
+
+from ynab_client import shift_month
 
 # YNAB goal cadence codes
 MONTHLY_GOAL_CADENCE = 1
@@ -148,4 +151,76 @@ def print_allocation_preview(allocation_plan, starting_ready_to_assign, ending_r
             f"  [{row['pass_action']:<16}] {row['category_group']} / {row['category_name']}: "
             f"${row['old_budgeted']:,.2f} -> ${row['new_budgeted']:,.2f} "
             f"(delta ${row['delta']:+,.2f}, new balance ${row['new_balance']:,.2f})"
+        )
+
+
+def check_affordability(category, limit_3m, amount, income_gap, today=None):
+    today = today or datetime.date.today()
+    amount = round(float(amount), 2)
+    limit_3m = round(float(limit_3m), 2)
+    normal_remaining_2m = round(limit_3m * (2.0 / 3.0), 2)
+    category_remaining_after = round(category["balance"] - amount, 2)
+    shortfall = round(max(0.0, normal_remaining_2m - category_remaining_after), 2)
+    income_gap = round(float(income_gap), 2)
+    monthly_available = round(max(0.0, income_gap), 2)
+
+    income_ok = income_gap > 0
+    category_ok = category_remaining_after >= normal_remaining_2m
+    can_afford = income_ok and category_ok
+
+    reasons = []
+    if not income_ok:
+        reasons.append(f"income gap is ${income_gap:+,.2f}/mo (projected spend meets or exceeds income)")
+    if not category_ok:
+        reasons.append(
+            f"remaining balance ${category_remaining_after:,.2f} is below 2-month normal spend "
+            f"${normal_remaining_2m:,.2f} (short ${shortfall:,.2f})"
+        )
+
+    months_needed = None
+    target_date = None
+    if not can_afford and monthly_available > 0:
+        months_needed = math.ceil(amount / monthly_available)
+        target_date = shift_month(today.replace(day=1), months_needed).isoformat()
+
+    return {
+        "category_group": category["category_group"],
+        "category_name": category["category_name"],
+        "amount": amount,
+        "limit_3m": limit_3m,
+        "balance": round(float(category["balance"]), 2),
+        "normal_remaining_2m": normal_remaining_2m,
+        "category_remaining_after": category_remaining_after,
+        "shortfall": shortfall,
+        "income_gap": income_gap,
+        "monthly_available": monthly_available,
+        "can_afford": can_afford,
+        "reasons": reasons,
+        "target_amount": None if can_afford else amount,
+        "months_needed": months_needed,
+        "target_date": target_date,
+    }
+
+
+def print_affordability_result(result):
+    verdict = "YES" if result["can_afford"] else "NO"
+    print(f"\nPurchase check: {result['category_group']} / {result['category_name']} — ${result['amount']:,.2f} -> {verdict}")
+    print(
+        f"  Balance: ${result['balance']:,.2f} -> ${result['category_remaining_after']:,.2f} after purchase "
+        f"(2m normal spend: ${result['normal_remaining_2m']:,.2f}, 3m limit: ${result['limit_3m']:,.2f})"
+    )
+    print(f"  Income gap: ${result['income_gap']:+,.2f}/mo")
+    if result["can_afford"]:
+        return
+    for reason in result["reasons"]:
+        print(f"  Reason: {reason}")
+    if result["months_needed"] is not None:
+        print(
+            f"  Suggested savings goal: ${result['target_amount']:,.2f} "
+            f"(save ${result['monthly_available']:,.2f}/mo -> ready in {result['months_needed']} month(s), target {result['target_date']})"
+        )
+    else:
+        print(
+            f"  Suggested savings goal: ${result['target_amount']:,.2f} "
+            f"(no target date until monthly income exceeds projected spend)"
         )

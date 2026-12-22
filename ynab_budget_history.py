@@ -4,15 +4,18 @@ import datetime
 from allocator import (
     can_apply_to_ynab,
     cap_forecasts_with_goals,
+    check_affordability,
     is_monthly_goal,
     monthly_goal_target,
     plan_monthly_allocation,
+    print_affordability_result,
     print_allocation_preview,
     update_spending_goal,
 )
 from forecast import (
     audit_forecast_snapshots,
     backfill_forecast_snapshots,
+    forecast_next_3_months,
     get_latest_month_spend,
     group_by_category,
     run_forecast_snapshot_step,
@@ -48,6 +51,10 @@ def parse_args(argv=None):
         "--apply", action="store_true",
         help="Allow live YNAB allocation updates (blocked before 2027-01-01).",
     )
+    parser.add_argument(
+        "--check-purchase", nargs=2, metavar=("CATEGORY", "AMOUNT"),
+        help="Read-only check whether a purchase in CATEGORY costing AMOUNT is affordable.",
+    )
     return parser.parse_args(argv)
 
 
@@ -58,6 +65,30 @@ def main(argv=None):
     if not history_rows:
         print("No completed budget history rows found.")
         raise SystemExit
+
+    if args.check_purchase:
+        category_name, amount_str = args.check_purchase
+        amount = float(amount_str)
+        rows_by_category = group_by_category(history_rows)
+        last_history_month, _ = get_latest_month_spend(rows_by_category)
+        active_split, active_weight = load_model_settings(last_history_month)
+        forecast_summary = forecast_next_3_months(rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split)
+        target_year = datetime.date.today().year - 1
+        baseline_income = fetch_monthly_income_baseline(target_year)
+        income_gap = round(baseline_income - forecast_summary["projected_monthly"], 2)
+        goals_by_key = {(g["category_group"], g["category_name"]): g for g in load_spending_goals()}
+        active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
+        capped_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
+        limit_by_key = {(r["category_group"], r["category_name"]): r["projected_next_3m"] for r in capped_forecasts}
+        current_categories = current_ctx["categories"] if current_ctx else []
+        match = next((cat for cat in current_categories if cat["category_name"].lower() == category_name.lower()), None)
+        if match is None:
+            print(f"Category not found: {category_name}")
+            raise SystemExit(1)
+        limit_3m = limit_by_key.get((match["category_group"], match["category_name"]), 0.0)
+        result = check_affordability(match, limit_3m, amount, income_gap)
+        print_affordability_result(result)
+        return
 
     if args.backfill_snapshots:
         ordered_snapshots = backfill_forecast_snapshots(history_rows, args.backfill_snapshots)

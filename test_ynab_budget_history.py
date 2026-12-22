@@ -9,6 +9,7 @@ import ynab_client
 from allocator import (
     can_apply_to_ynab,
     cap_forecasts_with_goals,
+    check_affordability,
     is_monthly_goal,
     monthly_goal_target,
     plan_monthly_allocation,
@@ -475,7 +476,9 @@ def test_parse_args_backfill_validation():
     default_args = parse_args([])
     assert default_args.backfill_snapshots is None
     assert default_args.apply is False
+    assert default_args.check_purchase is None
     assert parse_args(["--apply"]).apply is True
+    assert parse_args(["--check-purchase", "Eating Out", "600"]).check_purchase == ["Eating Out", "600"]
     assert parse_args(["--backfill-snapshots", "2025-10"]).backfill_snapshots == datetime.date(2025, 10, 1)
 
     with pytest.raises(SystemExit):
@@ -747,3 +750,41 @@ def test_apply_monthly_allocation(monkeypatch):
     count = apply_monthly_allocation(allocation_plan, datetime.date(2027, 1, 1))
     assert count == 1
     assert calls == [("last-used", datetime.date(2027, 1, 1), "cat-1", -300000)]
+
+
+def test_check_affordability_cases():
+    category = {"category_group": "Frequent", "category_name": "Category A", "balance": 1800.0}
+    today = datetime.date(2027, 1, 15)
+
+    # Case A: positive income gap and remaining balance covers 2 months of normal spend
+    affordable = check_affordability(category, limit_3m=1800.0, amount=500.0, income_gap=1000.0, today=today)
+    assert affordable["can_afford"] is True
+    assert affordable["category_remaining_after"] == 1300.0
+    assert affordable["normal_remaining_2m"] == 1200.0
+    assert affordable["shortfall"] == 0.0
+    assert affordable["target_amount"] is None
+    assert affordable["months_needed"] is None
+
+    # Case B: positive income gap, but purchase dips into months 2/3 normal spend
+    over_limit = check_affordability(category, limit_3m=1800.0, amount=900.0, income_gap=1000.0, today=today)
+    assert over_limit["can_afford"] is False
+    assert over_limit["category_remaining_after"] == 900.0
+    assert over_limit["shortfall"] == 300.0
+    assert over_limit["target_amount"] == 900.0
+    assert over_limit["months_needed"] == 1
+    assert over_limit["target_date"] == "2027-02-01"
+
+    # Case B2: multi-month savings timeline when amount exceeds one month's income gap
+    multi_month = check_affordability(category, limit_3m=1800.0, amount=1500.0, income_gap=600.0, today=today)
+    assert multi_month["can_afford"] is False
+    assert multi_month["months_needed"] == 3
+    assert multi_month["target_date"] == "2027-04-01"
+
+    # Case C: remaining balance covers 2 months, but negative income gap still blocks purchase
+    deficit = check_affordability(category, limit_3m=1800.0, amount=500.0, income_gap=-500.0, today=today)
+    assert deficit["can_afford"] is False
+    assert deficit["category_remaining_after"] == 1300.0
+    assert deficit["shortfall"] == 0.0
+    assert deficit["target_amount"] == 500.0
+    assert deficit["months_needed"] is None
+    assert deficit["target_date"] is None
