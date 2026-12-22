@@ -12,9 +12,10 @@ MONTHS_TO_FETCH = 18
 RECENT_MONTHS = 6
 TUNING_RECENT_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
 TUNING_CADENCE_OPTIONS = (False, True)
-TARGET_BAND_COVERAGE = 0.80
-SIMULATION_RUNS = 2000
+MIN_TUNING_IMPROVEMENT_PCT = 0.05
+SIMULATION_RUNS = 10000
 SIMULATION_SEED = 42
+LIVE_UPDATE_START_DATE = datetime.date(2027, 1, 1)
 EXCLUDED_CATEGORIES = []
 EXCLUDED_GROUPS = ["Internal Master Category", "Credit Card Payments", "Savings Goals"]
 
@@ -49,6 +50,21 @@ def milliunits_to_currency(value):
     if value is None:
         return None
     return round(value / 1000.0, 2)
+
+def currency_to_milliunits(value):
+    return round(value * 1000)
+
+def is_monthly_goal(goal_cadence, goal_cadence_frequency):
+    return goal_cadence == MONTHLY_GOAL_CADENCE and goal_cadence_frequency == 1
+
+def can_apply_to_ynab(apply_flag, today=None):
+    if not apply_flag:
+        return False
+    today = today or datetime.date.today()
+    if today < LIVE_UPDATE_START_DATE:
+        print(f"Dry run: live YNAB updates are blocked before {LIVE_UPDATE_START_DATE.isoformat()}.")
+        return False
+    return True
 
 def get_db_connection():
     OUTPUT_FOLDER.mkdir(exist_ok=True)
@@ -152,8 +168,9 @@ def load_model_settings(updated_for_month, updated_at=None):
     return bool(row["split_by_goal_cadence"]), float(row["recent_weight"])
 
 def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
-    # Use recent average for monthly goals when cadence splitting is enabled
-    if split_by_goal_cadence and category_rows[-1]["goal_cadence"] == MONTHLY_GOAL_CADENCE:
+    # Use recent average for monthly goals (1/1) when cadence splitting is enabled
+    latest = category_rows[-1]
+    if split_by_goal_cadence and is_monthly_goal(latest["goal_cadence"], latest["goal_cadence_frequency"]):
         recent_weight = 1.0
 
     # Blend the full-window average with the most recent N months
@@ -275,7 +292,7 @@ def simulate_3m_spend(rows_by_category, runs=SIMULATION_RUNS, seed=SIMULATION_SE
     return total_summary, category_risks
 
 # Pipeline
-def export_budget_history(cutoff_month=None):
+def fetch_budget_data(cutoff_month=None):
     token = keyring.get_password("ynab", "api_token")
     if not token:
         raise ValueError("No YNAB token found in Credential Manager (service='ynab', username='api_token').")
@@ -286,14 +303,17 @@ def export_budget_history(cutoff_month=None):
     configuration = ynab.Configuration(access_token=token)
 
     rows = []
+    current_month_context = None
     with ynab.ApiClient(configuration) as api_client:
         # Fetch the full plan in 1 API call instead of 19 separate month calls
         plan_response = ynab.PlansApi(api_client).get_plan_by_id(plan_id)
 
         # YNAB leaves category_group_name blank on monthly categories, so look it up by group ID
         group_names = {}
-        for group in plan_response.data.plan.category_groups:
+        group_order = {}
+        for idx, group in enumerate(plan_response.data.plan.category_groups):
             group_names[group.id] = group.name
+            group_order[group.id] = idx
 
         target_months = [
             month_detail for month_detail in plan_response.data.plan.months
@@ -325,6 +345,8 @@ def export_budget_history(cutoff_month=None):
                         "balance": milliunits_to_currency(category.balance),
                         "goal_type": category.goal_type or "",
                         "goal_cadence": category.goal_cadence,
+                        "goal_cadence_frequency": category.goal_cadence_frequency,
+                        "goal_target_month": category.goal_target_month.isoformat() if category.goal_target_month else None,
                         "goal_target": milliunits_to_currency(category.goal_target),
                         "goal_under_funded": milliunits_to_currency(category.goal_under_funded),
                         "goal_overall_funded": milliunits_to_currency(category.goal_overall_funded),
@@ -332,7 +354,49 @@ def export_budget_history(cutoff_month=None):
                     }
                 )
 
-    return rows
+        current_detail = next(
+            (month_detail for month_detail in plan_response.data.plan.months if month_detail.month == current_month),
+            None,
+        )
+        if current_detail is not None:
+            ordered_categories = []
+            for idx, category in enumerate(current_detail.categories):
+                group_name = group_names.get(category.category_group_id, "")
+                if category.deleted or category.hidden or category.name in EXCLUDED_CATEGORIES:
+                    continue
+                if group_name in EXCLUDED_GROUPS:
+                    continue
+                ordered_categories.append(
+                    (
+                        group_order.get(category.category_group_id, len(group_order)),
+                        idx,
+                        {
+                            "category_id": str(category.id),
+                            "category_group": group_name,
+                            "category_name": category.name,
+                            "goal_type": category.goal_type or "",
+                            "goal_cadence": category.goal_cadence,
+                            "goal_cadence_frequency": category.goal_cadence_frequency,
+                            "goal_target_month": category.goal_target_month.isoformat() if category.goal_target_month else None,
+                            "goal_under_funded": milliunits_to_currency(category.goal_under_funded),
+                            "budgeted": milliunits_to_currency(category.budgeted),
+                            "activity": milliunits_to_currency(category.activity),
+                            "balance": milliunits_to_currency(category.balance),
+                        },
+                    )
+                )
+            ordered_categories.sort(key=lambda item: (item[0], item[1]))
+            current_month_context = {
+                "month": current_detail.month,
+                "to_be_budgeted": milliunits_to_currency(current_detail.to_be_budgeted),
+                "categories": [item[2] for item in ordered_categories],
+            }
+
+    return rows, current_month_context
+
+def export_budget_history(cutoff_month=None):
+    history_rows, _ = fetch_budget_data(cutoff_month=cutoff_month)
+    return history_rows
 
 def group_by_category(history_rows):
     rows_by_category = {}
@@ -437,9 +501,12 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, 
     audit_summary = audit_forecast_snapshots(snapshots_for_audit)
     if audit_summary and "windows_evaluated" in audit_summary:
         tuning = tune_forecast_settings(rows_by_category, audit_summary, current_split=active_split, current_weight=active_weight)
-        if tuning and tuning["tuning_triggered"] and tuning["total_miss_improvement"] > 0:
-            active_split = tuning["best"]["split_by_goal_cadence"]
-            active_weight = tuning["best"]["recent_weight"]
+        if tuning:
+            baseline_miss = tuning["baseline"]["avg_total_miss"]
+            improvement_pct = tuning["total_miss_improvement"] / baseline_miss if baseline_miss > 0 else 0.0
+            if improvement_pct >= MIN_TUNING_IMPROVEMENT_PCT:
+                active_split = tuning["best"]["split_by_goal_cadence"]
+                active_weight = tuning["best"]["recent_weight"]
 
     save_model_settings(active_split, active_weight, last_history_month, updated_at=run_date)
 
@@ -653,22 +720,11 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
 
     total_miss_improvement = round(baseline["avg_total_miss"] - lowest_miss_settings["avg_total_miss"], 2)
     category_miss_improvement = round(baseline["avg_category_miss"] - lowest_miss_settings["avg_category_miss"], 2)
-
-    tuning_triggered = None
-    if audit_summary and "windows_evaluated" in audit_summary:
-        miss_triggered = audit_summary["avg_model_miss_3m"] > audit_summary["avg_monte_carlo_miss_3m"]
-        band_triggered = audit_summary["band_hit_rate"] < TARGET_BAND_COVERAGE
-        tuning_triggered = miss_triggered or band_triggered
-        trigger_detail = (
-            f"3m Model ${audit_summary['avg_model_miss_3m']:,.2f} vs MC ${audit_summary['avg_monte_carlo_miss_3m']:,.2f}, "
-            f"P10-P90 {audit_summary['band_hit_rate'] * 100:.0f}%"
-        )
-        trigger_status = f"triggered ({trigger_detail})" if tuning_triggered else f"not triggered ({trigger_detail})"
-    else:
-        trigger_status = "pending 3 closed months"
+    baseline_miss = baseline["avg_total_miss"]
+    improvement_pct = total_miss_improvement / baseline_miss if baseline_miss > 0 else 0.0
 
     print(
-        f"\nForecast tuning ({trigger_status}):\n"
+        f"\nForecast tuning:\n"
         f"  Current     (split={str(baseline['split_by_goal_cadence']):<5}, weight={baseline['recent_weight']}) -> "
         f"Total miss: ${baseline['avg_total_miss']:,.2f}/mo | "
         f"Actual - forecast: ${baseline['avg_total_bias']:+,.2f}/mo | "
@@ -677,7 +733,7 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
         f"Total miss: ${lowest_miss_settings['avg_total_miss']:,.2f}/mo | "
         f"Actual - forecast: ${lowest_miss_settings['avg_total_bias']:+,.2f}/mo | "
         f"Avg miss/category: ${lowest_miss_settings['avg_category_miss']:,.2f} | "
-        f"Improvement: ${total_miss_improvement:+,.2f}/mo"
+        f"Improvement: ${total_miss_improvement:+,.2f}/mo ({improvement_pct * 100:+.1f}%)"
     )
 
     return {
@@ -685,7 +741,6 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
         "best": lowest_miss_settings,
         "total_miss_improvement": total_miss_improvement,
         "category_miss_improvement": category_miss_improvement,
-        "tuning_triggered": tuning_triggered,
         "candidates": scored_combinations,
     }
 
