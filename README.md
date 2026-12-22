@@ -23,7 +23,8 @@ python -m keyring set ynab api_token
 Common commands (run from `ynab-forecast-pipeline/`):
 
 ```powershell
-python ynab_budget_history.py                              # Run full pipeline
+python ynab_budget_history.py                              # Run full pipeline (dry-run allocation preview)
+python ynab_budget_history.py --apply                      # Apply allocation updates (blocked before 2027-01-01)
 python ynab_budget_history.py --backfill-snapshots 2025-10 # Rebuild snapshots from YYYY-MM
 python -m pytest --verbose                                 # Run all unit tests
 ```
@@ -75,6 +76,7 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 | 6 | `audit_forecast_snapshots()` | Immediately scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, bias, win rate) and scores matured 3-month windows against `projected_next_3m` and `[P10, P90]`. |
 | 7 | `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (≥12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). |
 | 8 | `fetch_monthly_income_baseline()` / `monthly_goal_target()` / `update_spending_goal()` / `cap_forecasts_with_goals()` | On normal runs (skipped on `--backfill-snapshots`), compares prior-year monthly income against projected spend, seeds missing `SPENDING_GOAL_CATEGORIES` from YNAB's live `goal_target` (normalized to monthly), updates goals not yet updated for the latest closed month (`floor = $0`, `ceiling = projected_monthly`, `1m` window for `1/1`, `3m` for `1/6` & `13/1`), and exposes `cap_forecasts_with_goals()` for downstream allocation without mutating forecasts or snapshots. |
+| 9 | `plan_monthly_allocation()` / `print_allocation_preview()` / `apply_monthly_allocation()` | Computes a 3-pass rolling 3-month allocation from goal-capped forecasts (Pass 1 trims Monthly `1/1` only down to `$0` balance; Pass 2a covers negative balances; Pass 2b tops up in display order and leaves surplus in *Ready to Assign*), prints the dry-run preview, and PATCHes YNAB only when `--apply` is passed on/after `LIVE_UPDATE_START_DATE`. |
 
 > **Why `total_summary["p90"] < sum(category p90_3m)`:** `simulate_3m_spend()` sums categories by matching run index `i` before sorting totals. In any simulated quarter, some categories spike while others stay quiet.
 

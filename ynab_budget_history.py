@@ -829,11 +829,122 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
         "candidates": scored_combinations,
     }
 
+def plan_monthly_allocation(current_categories, forecast_categories, ready_to_assign):
+    proj_by_key = {(r["category_group"], r["category_name"]): r["projected_next_3m"] for r in forecast_categories}
+    pool = round(ready_to_assign, 2)
+    rows = []
+
+    for cat in current_categories:
+        key = (cat["category_group"], cat["category_name"])
+        proj_3m = round(proj_by_key.get(key, 0.0), 2)
+        rollover = round(cat["balance"] - cat["budgeted"] - cat["activity"], 2)
+        desired_budgeted = round(proj_3m - rollover, 2)
+        min_budgeted = round(-(rollover + cat["activity"]), 2)
+        is_monthly = is_monthly_goal(cat["goal_cadence"], cat["goal_cadence_frequency"])
+        # Non-Dec annual (13/1) and semi-annual (1/6) follow YNAB's goal_under_funded target
+        is_scheduled = (
+            (cat["goal_cadence"] == ANNUAL_GOAL_CADENCE and cat["goal_target_month"] and cat["goal_target_month"][5:7] != "12")
+            or (cat["goal_cadence"] == MONTHLY_GOAL_CADENCE and cat["goal_cadence_frequency"] == 6)
+        )
+        rows.append({
+            **cat,
+            "projected_next_3m": proj_3m,
+            "rollover": rollover,
+            "desired_budgeted": desired_budgeted,
+            "min_budgeted": min_budgeted,
+            "old_budgeted": cat["budgeted"],
+            "new_budgeted": cat["budgeted"],
+            "is_monthly": is_monthly,
+            "is_scheduled": is_scheduled,
+            "added_in_2a": 0.0,
+            "pass_action": "no_change",
+        })
+
+    # Pass 1: Trim Monthly (1/1) only (negative budgeted allowed, capped at balance >= $0.00)
+    for row in rows:
+        if row["is_monthly"] and row["desired_budgeted"] < row["new_budgeted"]:
+            trimmed_to = max(row["desired_budgeted"], row["min_budgeted"])
+            if trimmed_to < row["new_budgeted"]:
+                pool = round(pool + (row["new_budgeted"] - trimmed_to), 2)
+                row["new_budgeted"] = round(trimmed_to, 2)
+                row["pass_action"] = "trim"
+
+    # Pass 2a: Cover negative balances first
+    for row in rows:
+        if pool <= 0:
+            break
+        bal = round(row["rollover"] + row["new_budgeted"] + row["activity"], 2)
+        if bal < 0:
+            added = round(min(-bal, pool), 2)
+            row["new_budgeted"] = round(row["new_budgeted"] + added, 2)
+            row["added_in_2a"] = added
+            pool = round(pool - added, 2)
+            row["pass_action"] = "cover_neg"
+
+    # Pass 2b: Top up in YNAB display order until pool hits $0.00
+    for row in rows:
+        if pool <= 0:
+            break
+        if row["is_scheduled"]:
+            needed = round(max(0.0, (row["goal_under_funded"] or 0.0) - row["added_in_2a"]), 2)
+        else:
+            needed = round(max(0.0, row["desired_budgeted"] - row["new_budgeted"]), 2)
+        if needed > 0:
+            added = round(min(needed, pool), 2)
+            row["new_budgeted"] = round(row["new_budgeted"] + added, 2)
+            pool = round(pool - added, 2)
+            row["pass_action"] = "cover_neg+top_up" if row["pass_action"] == "cover_neg" else "top_up"
+
+    for row in rows:
+        row["delta"] = round(row["new_budgeted"] - row["old_budgeted"], 2)
+        row["new_balance"] = round(row["rollover"] + row["new_budgeted"] + row["activity"], 2)
+
+    return rows, round(ready_to_assign, 2), pool
+
+def print_allocation_preview(allocation_plan, starting_ready_to_assign, ending_ready_to_assign):
+    changed = [row for row in allocation_plan if row["delta"] != 0]
+    print(
+        f"\nRolling 3m allocation preview "
+        f"(Ready to Assign: ${starting_ready_to_assign:,.2f} -> ${ending_ready_to_assign:,.2f}, "
+        f"{len(changed)} changes):"
+    )
+    if not changed:
+        print("  No allocation changes.")
+        return
+    for row in changed:
+        print(
+            f"  [{row['pass_action']:<16}] {row['category_group']} / {row['category_name']}: "
+            f"${row['old_budgeted']:,.2f} -> ${row['new_budgeted']:,.2f} "
+            f"(delta ${row['delta']:+,.2f}, new balance ${row['new_balance']:,.2f})"
+        )
+
+def apply_monthly_allocation(allocation_plan, month, plan_id="last-used"):
+    changes = [row for row in allocation_plan if row["new_budgeted"] != row["old_budgeted"]]
+    if not changes:
+        print("No allocation changes to apply to YNAB.")
+        return 0
+    token = keyring.get_password("ynab", "api_token")
+    if not token:
+        raise ValueError("No YNAB token found in Credential Manager (service='ynab', username='api_token').")
+    with ynab.ApiClient(ynab.Configuration(access_token=token)) as api_client:
+        categories_api = ynab.CategoriesApi(api_client)
+        for row in changes:
+            body = ynab.PatchMonthCategoryWrapper(
+                category=ynab.SaveMonthCategory(budgeted=currency_to_milliunits(row["new_budgeted"]))
+            )
+            categories_api.update_month_category(plan_id, month, row["category_id"], body)
+    print(f"Applied {len(changes)} allocation update(s) to YNAB for {month.isoformat()}.")
+    return len(changes)
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="YNAB budget history, forecasting, and snapshot auditing pipeline.")
     parser.add_argument(
         "--backfill-snapshots", type=parse_month_arg, metavar="YYYY-MM",
         help="Rebuild forecast snapshots starting from YYYY-MM through the latest closed month.",
+    )
+    parser.add_argument(
+        "--apply", action="store_true",
+        help="Allow live YNAB allocation updates (blocked before 2027-01-01).",
     )
     return parser.parse_args(argv)
 
@@ -884,12 +995,14 @@ def main(argv=None):
                     f"  Goal ({cat['category_group']} / {cat['category_name']}): "
                     f"seeded at ${seed_goal:,.2f}/mo from YNAB target ({last_history_month})"
                 )
-                updated_goals.append({
+                new_row = {
                     "category_group": cat["category_group"],
                     "category_name": cat["category_name"],
                     "current_goal": seed_goal,
                     "updated_for_month": last_history_month,
-                })
+                }
+                updated_goals.append(new_row)
+                goals_by_key[key] = new_row
                 continue
             goal = goals_by_key[key]
             if goal["updated_for_month"] == last_history_month:
@@ -913,9 +1026,21 @@ def main(argv=None):
                 f"  Goal ({cat['category_group']} / {cat['category_name']}): "
                 f"${goal['current_goal']:,.2f} -> ${new_goal:,.2f} [{action}, {len(window_rows)}m avg ${window_avg_spend:,.2f}/mo]"
             )
-            updated_goals.append({**goal, "current_goal": new_goal, "updated_for_month": last_history_month})
+            new_row = {**goal, "current_goal": new_goal, "updated_for_month": last_history_month}
+            updated_goals.append(new_row)
+            goals_by_key[key] = new_row
         if updated_goals:
             save_spending_goals(updated_goals)
+
+        if current_ctx is not None:
+            active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
+            alloc_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
+            alloc_plan, starting_ready_to_assign, ending_ready_to_assign = plan_monthly_allocation(
+                current_ctx["categories"], alloc_forecasts, current_ctx["to_be_budgeted"]
+            )
+            print_allocation_preview(alloc_plan, starting_ready_to_assign, ending_ready_to_assign)
+            if can_apply_to_ynab(args.apply):
+                apply_monthly_allocation(alloc_plan, current_ctx["month"])
 
     audit_summary = audit_forecast_snapshots(ordered_snapshots)
     next_month = shift_month(parse_month_arg(ordered_snapshots[-1]["last_history_month"]), 1).strftime("%Y-%m")

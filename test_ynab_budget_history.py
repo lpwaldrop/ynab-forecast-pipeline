@@ -7,6 +7,7 @@ import ynab_budget_history
 from ynab_budget_history import (
     DB_FILENAME,
     MONTHS_TO_FETCH,
+    apply_monthly_allocation,
     audit_forecast_snapshots,
     avg_category_misses,
     backfill_forecast_snapshots,
@@ -23,6 +24,7 @@ from ynab_budget_history import (
     milliunits_to_currency,
     monthly_goal_target,
     parse_args,
+    plan_monthly_allocation,
     project_monthly_spend,
     round_to_nearest_5,
     run_forecast_snapshot_step,
@@ -462,7 +464,10 @@ def test_run_forecast_snapshot_step_tuning_improvement_gate(tmp_path, monkeypatc
 
 
 def test_parse_args_backfill_validation():
-    assert parse_args([]).backfill_snapshots is None
+    default_args = parse_args([])
+    assert default_args.backfill_snapshots is None
+    assert default_args.apply is False
+    assert parse_args(["--apply"]).apply is True
     assert parse_args(["--backfill-snapshots", "2025-10"]).backfill_snapshots == datetime.date(2025, 10, 1)
 
     with pytest.raises(SystemExit):
@@ -602,3 +607,135 @@ def test_cap_forecasts_with_goals():
     assert capped[1]["projected_next_3m"] == 900.0   # already below 3 * $350
     assert capped[2]["projected_next_3m"] == 2000.0  # not opted in
     assert forecast_categories[0]["projected_next_3m"] == 1500.0  # original unmutated
+
+
+def test_plan_monthly_allocation_trim_cases():
+    def make_cat(name, cadence, freq, budgeted, activity, balance, target_month=None, under_funded=0.0):
+        return {
+            "category_id": f"id-{name}",
+            "category_group": "Group",
+            "category_name": name,
+            "goal_type": "NEED",
+            "goal_cadence": cadence,
+            "goal_cadence_frequency": freq,
+            "goal_target_month": target_month,
+            "goal_under_funded": under_funded,
+            "budgeted": budgeted,
+            "activity": activity,
+            "balance": balance,
+        }
+
+    current_categories = [
+        # Case A (no spend): rollover=900, proj=600 -> desired=-300, min=-900 -> new=-300, freed=+500
+        make_cat("Case A", 1, 1, budgeted=200.0, activity=0.0, balance=1100.0),
+        # Case B (small spend): rollover=900, proj=600 -> desired=-300, min=-850 -> new=-300, freed=+500
+        make_cat("Case B", 1, 1, budgeted=200.0, activity=-50.0, balance=1050.0),
+        # Case C (hits floor): rollover=400, proj=100 -> desired=-300, min=+100 -> new=+100, bal=0, freed=+200
+        make_cat("Case C", 1, 1, budgeted=300.0, activity=-500.0, balance=200.0),
+        # Annual (13/1) and semi-annual (1/6) are never trimmed
+        make_cat("Annual", 13, 1, budgeted=500.0, activity=0.0, balance=2000.0, target_month="2027-12-01"),
+        make_cat("Semiannual", 1, 6, budgeted=500.0, activity=0.0, balance=2000.0, target_month="2027-03-01"),
+    ]
+    forecasts = [
+        {"category_group": "Group", "category_name": "Case A", "projected_next_3m": 600.0},
+        {"category_group": "Group", "category_name": "Case B", "projected_next_3m": 600.0},
+        {"category_group": "Group", "category_name": "Case C", "projected_next_3m": 100.0},
+        {"category_group": "Group", "category_name": "Annual", "projected_next_3m": 100.0},
+        {"category_group": "Group", "category_name": "Semiannual", "projected_next_3m": 100.0},
+    ]
+
+    plan, starting_ready_to_assign, ending_ready_to_assign = plan_monthly_allocation(current_categories, forecasts, 0.0)
+    by_name = {row["category_name"]: row for row in plan}
+
+    assert starting_ready_to_assign == 0.0
+    assert ending_ready_to_assign == 1200.0
+    assert (by_name["Case A"]["new_budgeted"], by_name["Case A"]["new_balance"]) == (-300.0, 600.0)
+    assert (by_name["Case B"]["new_budgeted"], by_name["Case B"]["new_balance"]) == (-300.0, 550.0)
+    assert (by_name["Case C"]["new_budgeted"], by_name["Case C"]["new_balance"]) == (100.0, 0.0)
+    assert by_name["Annual"]["new_budgeted"] == 500.0
+    assert by_name["Annual"]["pass_action"] == "no_change"
+    assert by_name["Semiannual"]["new_budgeted"] == 500.0
+    assert by_name["Semiannual"]["pass_action"] == "no_change"
+
+
+def test_plan_monthly_allocation_pass2_priority_and_surplus():
+    current_categories = [
+        # Display order 1: Monthly needing $100 top-up (proj 300, rollover 200)
+        {
+            "category_id": "id-m1", "category_group": "Group", "category_name": "Monthly 1",
+            "goal_type": "NEED", "goal_cadence": 1, "goal_cadence_frequency": 1,
+            "goal_target_month": None, "goal_under_funded": 0.0,
+            "budgeted": 0.0, "activity": 0.0, "balance": 200.0,
+        },
+        # Display order 2: Scheduled non-Dec annual with -$40 balance and $100 goal_under_funded
+        # Pass 2a adds $40 -> balance $0; Pass 2b needs only $100 - $40 = $60
+        {
+            "category_id": "id-s1", "category_group": "Group", "category_name": "Scheduled Tax",
+            "goal_type": "NEED", "goal_cadence": 13, "goal_cadence_frequency": 1,
+            "goal_target_month": "2027-04-01", "goal_under_funded": 100.0,
+            "budgeted": 0.0, "activity": -40.0, "balance": -40.0,
+        },
+        # Display order 3: Dec annual needing $50 top-up (uses desired_budgeted, not goal_under_funded)
+        {
+            "category_id": "id-d1", "category_group": "Group", "category_name": "Dec Annual",
+            "goal_type": "NEED", "goal_cadence": 13, "goal_cadence_frequency": 1,
+            "goal_target_month": "2027-12-01", "goal_under_funded": 999.0,
+            "budgeted": 0.0, "activity": 0.0, "balance": 50.0,
+        },
+    ]
+    forecasts = [
+        {"category_group": "Group", "category_name": "Monthly 1", "projected_next_3m": 300.0},
+        {"category_group": "Group", "category_name": "Scheduled Tax", "projected_next_3m": 500.0},
+        {"category_group": "Group", "category_name": "Dec Annual", "projected_next_3m": 100.0},
+    ]
+
+    # Surplus case: pool $300 -> 2a spends $40, 2b spends $100 + $60 + $50 = $210 -> $50 left in RTA
+    plan, starting_ready_to_assign, ending_ready_to_assign = plan_monthly_allocation(current_categories, forecasts, 300.0)
+    by_name = {row["category_name"]: row for row in plan}
+    assert (starting_ready_to_assign, ending_ready_to_assign) == (300.0, 50.0)
+    assert by_name["Scheduled Tax"]["added_in_2a"] == 40.0
+    assert by_name["Scheduled Tax"]["new_budgeted"] == 100.0
+    assert by_name["Scheduled Tax"]["pass_action"] == "cover_neg+top_up"
+    assert by_name["Monthly 1"]["new_budgeted"] == 100.0
+    assert by_name["Dec Annual"]["new_budgeted"] == 50.0
+
+    # Scarce pool case: pool $70 -> 2a covers -$40 FIRST, leaving $30 for Monthly 1 (display order 1)
+    tight_plan, _, tight_ending = plan_monthly_allocation(current_categories, forecasts, 70.0)
+    tight_by_name = {row["category_name"]: row for row in tight_plan}
+    assert tight_ending == 0.0
+    assert tight_by_name["Scheduled Tax"]["new_budgeted"] == 40.0
+    assert tight_by_name["Monthly 1"]["new_budgeted"] == 30.0
+    assert tight_by_name["Dec Annual"]["new_budgeted"] == 0.0
+
+
+def test_apply_monthly_allocation(monkeypatch):
+    calls = []
+
+    class FakeApiClient:
+        def __init__(self, config):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeCategoriesApi:
+        def __init__(self, client):
+            pass
+
+        def update_month_category(self, plan_id, month, category_id, data):
+            calls.append((plan_id, month, category_id, data.category.budgeted))
+
+    monkeypatch.setattr(ynab_budget_history.keyring, "get_password", lambda service, user: "fake-token")
+    monkeypatch.setattr(ynab_budget_history.ynab, "ApiClient", FakeApiClient)
+    monkeypatch.setattr(ynab_budget_history.ynab, "CategoriesApi", FakeCategoriesApi)
+
+    allocation_plan = [
+        {"category_id": "cat-1", "old_budgeted": 200.0, "new_budgeted": -300.0},
+        {"category_id": "cat-2", "old_budgeted": 100.0, "new_budgeted": 100.0},  # unchanged -> skipped
+    ]
+    count = apply_monthly_allocation(allocation_plan, datetime.date(2027, 1, 1))
+    assert count == 1
+    assert calls == [("last-used", datetime.date(2027, 1, 1), "cat-1", -300000)]
