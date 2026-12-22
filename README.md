@@ -40,8 +40,9 @@ Defined at the top of [ynab_budget_history.py](ynab_budget_history.py):
 | `RECENT_MONTHS` | `6` | Window size for recent-spending average |
 | `TUNING_RECENT_WEIGHTS` | `(0.0, 0.25, 0.5, 0.75, 1.0)` | Candidate weights tested by `tune_forecast_settings()` |
 | `TUNING_CADENCE_OPTIONS` | `(False, True)` | Cadence-split options tested during tuning |
-| `TARGET_BAND_COVERAGE` | `0.80` | Target `P10–P90` hit rate for snapshot auditing |
-| `SIMULATION_RUNS` / `SIMULATION_SEED` | `2000` / `42` | Reproducible bootstrap Monte Carlo simulation settings |
+| `MIN_TUNING_IMPROVEMENT_PCT` | `0.05` | Minimum relative `avg_total_miss` improvement (5%) required to switch model settings |
+| `SIMULATION_RUNS` / `SIMULATION_SEED` | `10000` / `42` | Reproducible bootstrap Monte Carlo simulation settings |
+| `LIVE_UPDATE_START_DATE` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
 | `EXCLUDED_CATEGORIES` | `[]` | Manual list of volatile/outlier category names to skip |
 | `EXCLUDED_GROUPS` | `["Internal Master Category", "Credit Card Payments", "Savings Goals"]` | Groups excluded from spending analysis |
 
@@ -64,13 +65,13 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 
 | # | Function(s) | What It Does |
 | --- | --- | --- |
-| 1 | `export_budget_history()` | Reads token from `keyring`, filters completed months (`cutoff_month <= month < current_month`), cleans/converts amounts, and returns history rows in memory. |
+| 1 | `fetch_budget_data()` / `export_budget_history()` | Reads token from `keyring`, fetches the full plan in one call, returns `(history_rows, current_month_context)` (including `goal_cadence_frequency` and `goal_target_month`); `export_budget_history()` wraps it to return just `history_rows`. |
 | 2 | `group_by_category()` | Groups flat monthly rows into a dict keyed by `(category_group, category_name)`. |
-| 3 | `forecast_next_3_months()` | Applies `project_monthly_spend()` to all 18 months for active categories, multiplies by 3 for `projected_next_3m`, and returns totals plus per-category `categories` rows. |
-| 4 | `monte_carlo_forecast()` | Runs `simulate_3m_spend()` (`2,000` bootstrap draws of 3 monthly spends per category) and computes `P10` / `P50` / `P90` totals. |
-| 5 | `run_forecast_snapshot_step()` / `save_forecast_snapshot()` | Totals the latest closed month's spend (`get_latest_month_spend()`), audits prior snapshots, triggers tuning if needed, runs steps 3–4, and upserts one row keyed by `last_history_month` in SQLite. |
+| 3 | `forecast_next_3_months()` | Applies `project_monthly_spend()` (using `is_monthly_goal()` to distinguish `1/1` from `1/6`) to all 18 months for active categories, multiplies by 3 for `projected_next_3m`, and returns totals plus per-category `categories` rows. |
+| 4 | `monte_carlo_forecast()` | Runs `simulate_3m_spend()` (`10,000` bootstrap draws of 3 monthly spends per category) and computes `P10` / `P50` / `P90` totals. |
+| 5 | `run_forecast_snapshot_step()` / `save_forecast_snapshot()` | Totals the latest closed month's spend (`get_latest_month_spend()`), audits prior snapshots, switches model settings if tuning beats baseline `avg_total_miss` by ≥ 5%, runs steps 3–4, and upserts one row keyed by `last_history_month` in SQLite. |
 | 6 | `audit_forecast_snapshots()` | Immediately scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, bias, win rate) and scores matured 3-month windows against `projected_next_3m` and `[P10, P90]`. |
-| 7 | `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (≥12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. Triggers when `Model` loses to `P50` or `P10–P90` hit rate drops below `80%`. |
+| 7 | `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (≥12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). |
 
 > **Why `total_summary["p90"] < sum(category p90_3m)`:** `simulate_3m_spend()` sums categories by matching run index `i` before sorting totals. In any simulated quarter, some categories spike while others stay quiet.
 
@@ -136,7 +137,7 @@ Walk-forward 2026-08 to 2026-10 (15m train) -> Long: $59.11 | 6m: $63.77 | Model
 
 Walk-forward overall avg                    -> Long: $66.28 | 6m: $63.43 | Model: $65.86
 
-Monte Carlo 3m spend (2000 runs) -> P10: $8,339.57 | P50: $9,092.80 | P90: $10,370.88
+Monte Carlo 3m spend (10000 runs) -> P10: $8,343.79 | P50: $9,154.72 | P90: $10,392.75
 
 Forecast tuning (pending next closed snapshot):
   Current     (split=True , weight=0.0) -> Total miss: $160.20/mo | Actual - forecast: $+108.92/mo | Avg miss/category: $65.86
@@ -201,5 +202,5 @@ Plain-English topics to review end-to-end later:
 1. **Simple averages + cadence split (`RECENT_WEIGHT`, `SPLIT_BY_GOAL_CADENCE`):** Why monthly bills use 6m while annual/irregular categories use 18m.
 2. **Multiple walk-forward windows (`9m` / `12m` / `15m`):** Avoiding overfitting to one lucky or unlucky quarter.
 3. **Error metrics:** `avg_total_miss` (overall budget accuracy), `avg_category_miss` (catches canceling errors), `median_category_miss` (typical category, outlier-resistant), and `bias` (systematic over/under-forecasting).
-4. **Monte Carlo (`simulate_3m_spend`, `P10 / P50 / P90`):** Why 2,000 random 3-month draws capture realistic ranges without assuming a bell curve.
-5. **Audit vs. tuning trigger:** Why comparing the formula against `P50` decides when to re-tune.
+4. **Monte Carlo (`simulate_3m_spend`, `P10 / P50 / P90`):** Why 10,000 random 3-month draws capture realistic ranges without assuming a bell curve.
+5. **Audit vs. tuning gate:** Why a 5% improvement margin (`MIN_TUNING_IMPROVEMENT_PCT`) prevents noisy setting switches while `audit_forecast_snapshots()` tracks `P50` and `P10–P90` health.
