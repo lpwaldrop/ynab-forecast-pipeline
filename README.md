@@ -43,7 +43,9 @@ Defined at the top of [ynab_budget_history.py](ynab_budget_history.py):
 | `MIN_TUNING_IMPROVEMENT_PCT` | `0.05` | Minimum relative `avg_total_miss` improvement (5%) required to switch model settings |
 | `SIMULATION_RUNS` / `SIMULATION_SEED` | `10000` / `42` | Reproducible bootstrap Monte Carlo simulation settings |
 | `LIVE_UPDATE_START_DATE` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
+| `INCOME_PAYEES` | `("Income",)` | Payee names counted toward the prior-year monthly income baseline |
 | `EXCLUDED_CATEGORIES` | `[]` | Manual list of volatile/outlier category names to skip |
+| `SPENDING_GOAL_CATEGORIES` | `["Shopping"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
 | `EXCLUDED_GROUPS` | `["Internal Master Category", "Credit Card Payments", "Savings Goals"]` | Groups excluded from spending analysis |
 
 ---
@@ -72,6 +74,7 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 | 5 | `run_forecast_snapshot_step()` / `save_forecast_snapshot()` | Totals the latest closed month's spend (`get_latest_month_spend()`), audits prior snapshots, switches model settings if tuning beats baseline `avg_total_miss` by ≥ 5%, runs steps 3–4, and upserts one row keyed by `last_history_month` in SQLite. |
 | 6 | `audit_forecast_snapshots()` | Immediately scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, bias, win rate) and scores matured 3-month windows against `projected_next_3m` and `[P10, P90]`. |
 | 7 | `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (≥12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). |
+| 8 | `fetch_monthly_income_baseline()` / `monthly_goal_target()` / `update_spending_goal()` / `cap_forecasts_with_goals()` | On normal runs (skipped on `--backfill-snapshots`), compares prior-year monthly income against projected spend, seeds missing `SPENDING_GOAL_CATEGORIES` from YNAB's live `goal_target` (normalized to monthly), updates goals not yet updated for the latest closed month (`floor = $0`, `ceiling = projected_monthly`, `1m` window for `1/1`, `3m` for `1/6` & `13/1`), and exposes `cap_forecasts_with_goals()` for downstream allocation without mutating forecasts or snapshots. |
 
 > **Why `total_summary["p90"] < sum(category p90_3m)`:** `simulate_3m_spend()` sums categories by matching run index `i` before sorting totals. In any simulated quarter, some categories spike while others stay quiet.
 
@@ -94,6 +97,7 @@ All persistent state lives in a single built-in `sqlite3` database (`outputs/yna
 | --- | --- | --- |
 | `forecast_snapshots` | `last_history_month` | One closed-month summary row (`actual_monthly_spend`, 3-month forecast, and Monte Carlo `P10`/`P50`/`P90`/`mean`) for snapshot auditing |
 | `model_settings` | `updated_for_month` | Tracks `(split_by_goal_cadence, recent_weight)` change history over time (seeded on first run) |
+| `spending_goals` | `(category_group, category_name)` | Persisted dynamic spending goals (`current_goal`, `updated_for_month`) seeded from YNAB's live `goal_target` for opted-in categories |
 
 ### Handling Schema Changes
 
