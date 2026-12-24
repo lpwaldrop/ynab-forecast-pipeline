@@ -35,7 +35,7 @@ from storage import (
     save_model_settings,
     save_spending_goals,
 )
-from ynab_budget_history import parse_args
+from ynab_budget_history import parse_arguments
 from ynab_client import (
     MONTHS_TO_FETCH,
     apply_monthly_allocation,
@@ -320,6 +320,7 @@ def test_shift_month_and_get_cutoff_month():
     assert shift_month(datetime.date(2025, 11, 1), -18) == datetime.date(2024, 5, 1)
     assert shift_month(datetime.date(2026, 1, 1), -1) == datetime.date(2025, 12, 1)
     assert shift_month(datetime.date(2025, 12, 1), 1) == datetime.date(2026, 1, 1)
+    assert shift_month(datetime.date(2026, 1, 31), 1) == datetime.date(2026, 2, 1)
     assert get_cutoff_month(months_back=18, reference_date=datetime.date(2025, 11, 15)) == datetime.date(2024, 5, 1)
 
 
@@ -472,17 +473,17 @@ def test_run_forecast_snapshot_step_tuning_improvement_gate(tmp_path, monkeypatc
     assert load_model_settings("2027-01") == (False, 0.75)
 
 
-def test_parse_args_backfill_validation():
-    default_args = parse_args([])
+def test_parse_arguments_backfill_validation():
+    default_args = parse_arguments([])
     assert default_args.backfill_snapshots is None
     assert default_args.apply is False
     assert default_args.check_purchase is None
-    assert parse_args(["--apply"]).apply is True
-    assert parse_args(["--check-purchase", "Eating Out", "600"]).check_purchase == ["Eating Out", "600"]
-    assert parse_args(["--backfill-snapshots", "2025-10"]).backfill_snapshots == datetime.date(2025, 10, 1)
+    assert parse_arguments(["--apply"]).apply is True
+    assert parse_arguments(["--check-purchase", "Eating Out", "600"]).check_purchase == ["Eating Out", "600"]
+    assert parse_arguments(["--backfill-snapshots", "2025-10"]).backfill_snapshots == datetime.date(2025, 10, 1)
 
     with pytest.raises(SystemExit):
-        parse_args(["--backfill-snapshots", "2025-13"])
+        parse_arguments(["--backfill-snapshots", "2025-13"])
 
 
 def test_model_settings_keeps_month_history(tmp_path, monkeypatch):

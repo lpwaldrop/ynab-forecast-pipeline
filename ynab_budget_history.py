@@ -41,33 +41,30 @@ from ynab_client import (
 SPENDING_GOAL_CATEGORIES = ["Shopping"]
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="YNAB budget history, forecasting, and snapshot auditing pipeline.")
+def parse_arguments(argv=None):
+    parser = argparse.ArgumentParser()
     parser.add_argument(
         "--backfill-snapshots", type=parse_month_arg, metavar="YYYY-MM",
-        help="Rebuild forecast snapshots starting from YYYY-MM through the latest closed month.",
     )
     parser.add_argument(
         "--apply", action="store_true",
-        help="Allow live YNAB allocation updates (blocked before 2027-01-01).",
     )
     parser.add_argument(
         "--check-purchase", nargs=2, metavar=("CATEGORY", "AMOUNT"),
-        help="Read-only check whether a purchase in CATEGORY costing AMOUNT is affordable.",
     )
     return parser.parse_args(argv)
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    cutoff_month = shift_month(args.backfill_snapshots, -(MONTHS_TO_FETCH - 1)) if args.backfill_snapshots else None
+def main():
+    arguments = parse_arguments()
+    cutoff_month = shift_month(arguments.backfill_snapshots, -(MONTHS_TO_FETCH - 1)) if arguments.backfill_snapshots else None
     history_rows, current_ctx = fetch_budget_data(cutoff_month=cutoff_month)
     if not history_rows:
         print("No completed budget history rows found.")
         raise SystemExit
 
-    if args.check_purchase:
-        category_name, amount_str = args.check_purchase
+    if arguments.check_purchase:
+        category_name, amount_str = arguments.check_purchase
         amount = float(amount_str)
         rows_by_category = group_by_category(history_rows)
         last_history_month, _ = get_latest_month_spend(rows_by_category)
@@ -90,8 +87,8 @@ def main(argv=None):
         print_affordability_result(result)
         return
 
-    if args.backfill_snapshots:
-        ordered_snapshots = backfill_forecast_snapshots(history_rows, args.backfill_snapshots)
+    if arguments.backfill_snapshots:
+        ordered_snapshots = backfill_forecast_snapshots(history_rows, arguments.backfill_snapshots)
         latest_cutoff = get_cutoff_month().isoformat()
         tune_rows = group_by_category([row for row in history_rows if row["month"] >= latest_cutoff])
     else:
@@ -173,7 +170,7 @@ def main(argv=None):
                 current_ctx["categories"], alloc_forecasts, current_ctx["to_be_budgeted"]
             )
             print_allocation_preview(alloc_plan, starting_ready_to_assign, ending_ready_to_assign)
-            if can_apply_to_ynab(args.apply):
+            if can_apply_to_ynab(arguments.apply):
                 apply_monthly_allocation(alloc_plan, current_ctx["month"])
 
     audit_summary = audit_forecast_snapshots(ordered_snapshots)

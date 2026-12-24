@@ -1,6 +1,7 @@
 import datetime
 import keyring
 import ynab
+from dateutil.relativedelta import relativedelta
 
 # Fetch & filtering settings
 MONTHS_TO_FETCH = 18
@@ -12,22 +13,15 @@ EXCLUDED_GROUPS = ["Internal Master Category", "Credit Card Payments", "Savings 
 # Date & currency helpers
 def shift_month(month_date, months_delta):
     """Return the 1st of the month shifted by months_delta months."""
-    # Shift months using a 0-based month index so year boundaries wrap cleanly
-    month_index = month_date.year * 12 + (month_date.month - 1) + months_delta
-    year, month_zero_based = divmod(month_index, 12)
-    # YNAB identifies every budget month by the 1st of that month (YYYY-MM-01)
-    return datetime.date(year, month_zero_based + 1, 1)
-
+    return month_date.replace(day=1) + relativedelta(months=months_delta)
 
 def get_cutoff_month(months_back=MONTHS_TO_FETCH, reference_date=None):
     today = reference_date or datetime.date.today()
     return shift_month(today.replace(day=1), -months_back)
 
-
 def parse_month_arg(month_str):
     """Parse a YYYY-MM string into the 1st day of that month."""
     return datetime.datetime.strptime(month_str, "%Y-%m").date().replace(day=1)
-
 
 def milliunits_to_currency(value):
     # YNAB stores money in milliunits (1000 = $1.00)
@@ -35,10 +29,8 @@ def milliunits_to_currency(value):
         return None
     return round(value / 1000.0, 2)
 
-
 def currency_to_milliunits(value):
     return round(value * 1000)
-
 
 # YNAB API calls
 def fetch_budget_data(cutoff_month=None):
@@ -144,11 +136,9 @@ def fetch_budget_data(cutoff_month=None):
 
     return rows, current_month_context
 
-
 def export_budget_history(cutoff_month=None):
     history_rows, _ = fetch_budget_data(cutoff_month=cutoff_month)
     return history_rows
-
 
 def fetch_monthly_income_baseline(target_year, income_payees=INCOME_PAYEES, plan_id="last-used"):
     token = keyring.get_password("ynab", "api_token")
@@ -175,7 +165,6 @@ def fetch_monthly_income_baseline(target_year, income_payees=INCOME_PAYEES, plan
             total += milliunits_to_currency(txn.amount)
 
     return round(total / 12.0, 2)
-
 
 def apply_monthly_allocation(allocation_plan, month, plan_id="last-used"):
     changes = [row for row in allocation_plan if row["new_budgeted"] != row["old_budgeted"]]
