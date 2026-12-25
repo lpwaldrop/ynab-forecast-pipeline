@@ -1,6 +1,6 @@
 # YNAB Forecast Pipeline
 
-A Python pipeline that pulls **18 completed months** of YNAB budget history in a single API call, forecasts 3-month category spending with Monte Carlo risk ranges, logs closed-month snapshots into SQLite for ongoing auditing and closed-loop auto-tuning, compares projected spend against the prior year's income baseline, and computes a rolling 3-month budget allocation preview (dry-run by default).
+A Python pipeline for forecasting where money is spent and using that forecast to manage it in YNAB. It pulls **18 completed months** of budget history in a single API call, forecasts 3-month category spending with Monte Carlo risk ranges, logs closed-month snapshots into SQLite for auditing and closed-loop auto-tuning, compares projected spend against the prior year's income baseline, and drives downstream money-management tools (spending goals, rolling 3-month allocation previews with dry-run by default, and purchase affordability checks).
 
 > **Why this exists:** When you cover overspending in YNAB, YNAB resets `goal_overall_left` to `0`, hiding chronic under-targeting. Analyzing 18 completed months of actual `activity` produces realistic 3-month spending projections per category, tracked and tuned over time in SQLite.
 
@@ -249,7 +249,7 @@ Automate the start-of-year target reset (independent of monthly rolling assignme
 
 - [ ] Build a read-only cadence audit for the completed calendar year showing current cadence, `goal_target_month`, active months (out of 12), min/avg/max monthly spend, peak ratio (`max / avg`), and old vs. proposed target (flagging `$0`-spend and loan-paired `DEBT` categories).
 - [ ] Add an opt-in `--reset-targets` YNAB apply step using `CategoriesApi.update_category()` (`PATCH /v1/plans/{plan_id}/categories/{category_id}`) with a dry-run preview by default.
-- Design notes: round up to nearest `$10`; Dec Annual (`13/1`) uses full 12m spend; Semi-annual (`1/6`) uses `12m / 2`; skip non-Dec Annual, Monthly (`1/1`), `DEBT`, and goal-less categories; omit `goal_frequency` and `goal_target_date` in `SaveCategory`.
+- Design notes (TBD — may combine historical spending with forecasts): round up to nearest `$10`; Dec Annual (`13/1`) uses full 12m spend; Semi-annual (`1/6`) uses `12m / 2`; skip non-Dec Annual, Monthly (`1/1`), `DEBT`, and goal-less categories; omit `goal_frequency` and `goal_target_date` in `SaveCategory`.
 
 ### Forecast Accuracy & Optional Extensions
 
