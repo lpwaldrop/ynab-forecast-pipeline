@@ -429,7 +429,7 @@ def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, mo
         {"last_history_month": "2026-01", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
         {"last_history_month": "2026-02", "actual_monthly_spend": "100.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0", "split_by_goal_cadence": "True", "recent_weight": "0.0"},
     ]
-    ordered_early, early_forecast = run_forecast_snapshot_step(rows_by_category, two_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    ordered_early, early_forecast = run_forecast_snapshot_step(rows_by_category, two_prior, split_by_goal_cadence=True, recent_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (True, 0.0)
     assert early_forecast["projected_monthly"] == float(ordered_early[-1]["projected_monthly"])
 
@@ -437,7 +437,7 @@ def test_run_forecast_snapshot_step_waits_for_3m_window_then_adapts(tmp_path, mo
     three_prior = two_prior + [
         {"last_history_month": "2026-03", "actual_monthly_spend": "300.0", "projected_monthly": "100.0", "projected_next_3m": "300.0", "monte_carlo_p10_3m": "250.0", "monte_carlo_p50_3m": "300.0", "monte_carlo_p90_3m": "350.0"},
     ]
-    ordered_adapted, adapted_forecast = run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    ordered_adapted, adapted_forecast = run_forecast_snapshot_step(rows_by_category, three_prior, split_by_goal_cadence=True, recent_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01")[1] > 0.0
     assert float(ordered_adapted[-1]["projected_monthly"]) == 300.0
     assert adapted_forecast["projected_monthly"] == 300.0
@@ -460,17 +460,17 @@ def test_run_forecast_snapshot_step_tuning_improvement_gate(tmp_path, monkeypatc
 
     # Zero baseline miss -> stays on active settings (no division by zero)
     monkeypatch.setattr(forecast, "tune_forecast_settings", fake_tuning(0.0, 10.0))
-    run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    run_forecast_snapshot_step(rows_by_category, three_prior, split_by_goal_cadence=True, recent_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (True, 0.0)
 
     # Below 5% improvement (4.9%) -> stays on active settings
     monkeypatch.setattr(forecast, "tune_forecast_settings", fake_tuning(100.0, 4.9))
-    run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    run_forecast_snapshot_step(rows_by_category, three_prior, split_by_goal_cadence=True, recent_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (True, 0.0)
 
     # At exactly 5% improvement -> switches to best settings
     monkeypatch.setattr(forecast, "tune_forecast_settings", fake_tuning(100.0, 5.0))
-    run_forecast_snapshot_step(rows_by_category, three_prior, active_split=True, active_weight=0.0, run_date="2026-07-01")
+    run_forecast_snapshot_step(rows_by_category, three_prior, split_by_goal_cadence=True, recent_weight=0.0, run_date="2026-07-01")
     assert load_model_settings("2027-01") == (False, 0.75)
 
 

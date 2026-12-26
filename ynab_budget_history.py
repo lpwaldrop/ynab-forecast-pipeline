@@ -17,6 +17,8 @@ from forecast import (
     forecast_next_3_months,
     get_latest_month_spend,
     group_by_category,
+    print_audit_summary,
+    print_tuning_summary,
     run_forecast_snapshot_step,
     tune_forecast_settings,
 )
@@ -71,8 +73,8 @@ def main():
         amount = float(amount_str)
         rows_by_category = group_by_category(history_rows)
         last_history_month, _ = get_latest_month_spend(rows_by_category)
-        active_split, active_weight = load_model_settings(last_history_month)
-        forecast_summary = forecast_next_3_months(rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split)
+        split_by_goal_cadence, recent_weight = load_model_settings(last_history_month)
+        forecast_summary = forecast_next_3_months(rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence)
         target_year = datetime.date.today().year - 1
         baseline_income = fetch_monthly_income_baseline(target_year)
         income_gap = round(baseline_income - forecast_summary["projected_monthly"], 2)
@@ -97,10 +99,10 @@ def main():
     else:
         rows_by_category = group_by_category(history_rows)
         last_history_month, _ = get_latest_month_spend(rows_by_category)
-        active_split, active_weight = load_model_settings(last_history_month)
+        split_by_goal_cadence, recent_weight = load_model_settings(last_history_month)
         existing_snapshots = load_forecast_snapshots()
         prior_snapshots = [existing_snapshots[m] for m in sorted(existing_snapshots) if m < last_history_month]
-        ordered_snapshots, forecast_summary = run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight)
+        ordered_snapshots, forecast_summary = run_forecast_snapshot_step(rows_by_category, prior_snapshots, split_by_goal_cadence, recent_weight)
         tune_rows = rows_by_category
 
         target_year = datetime.date.today().year - 1
@@ -177,9 +179,11 @@ def main():
                 apply_monthly_allocation(alloc_plan, current_month_context["month"])
 
     audit_summary = audit_forecast_snapshots(ordered_snapshots)
+    print_audit_summary(audit_summary)
     next_month = shift_month(parse_month_arg(ordered_snapshots[-1]["last_history_month"]), 1).strftime("%Y-%m")
-    active_split, active_weight = load_model_settings(next_month)
-    tune_forecast_settings(tune_rows, audit_summary, current_split=active_split, current_weight=active_weight)
+    split_by_goal_cadence, recent_weight = load_model_settings(next_month)
+    tuning_result = tune_forecast_settings(tune_rows, audit_summary, current_split=split_by_goal_cadence, current_weight=recent_weight)
+    print_tuning_summary(tuning_result)
 
 
 if __name__ == "__main__":

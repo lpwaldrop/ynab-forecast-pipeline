@@ -3,7 +3,14 @@ import random
 from statistics import median
 from collections import defaultdict
 from allocator import is_monthly_goal
-from storage import delete_db, load_model_settings, save_forecast_snapshot, save_model_settings
+from storage import (
+    DEFAULT_RECENT_WEIGHT,
+    DEFAULT_SPLIT_BY_GOAL_CADENCE,
+    delete_db,
+    load_model_settings,
+    save_forecast_snapshot,
+    save_model_settings,
+)
 from ynab_client import MONTHS_TO_FETCH, parse_month_arg, shift_month
 
 # Forecasting, simulation & tuning settings
@@ -210,7 +217,7 @@ def get_latest_month_spend(rows_by_category):
     return last_history_month, actual_monthly_spend
 
 
-def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight, run_date=None):
+def run_forecast_snapshot_step(rows_by_category, prior_snapshots, split_by_goal_cadence, recent_weight, run_date=None):
     """Audit prior snapshots, adjust weights if triggered, forecast 3m, and save the snapshot."""
     last_history_month, actual_monthly_spend = get_latest_month_spend(rows_by_category)
 
@@ -219,18 +226,18 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, 
     ]
     audit_summary = audit_forecast_snapshots(snapshots_for_audit)
     if audit_summary and "windows_evaluated" in audit_summary:
-        tuning = tune_forecast_settings(rows_by_category, audit_summary, current_split=active_split, current_weight=active_weight)
+        tuning = tune_forecast_settings(rows_by_category, audit_summary, current_split=split_by_goal_cadence, current_weight=recent_weight)
         if tuning:
             baseline_miss = tuning["baseline"]["avg_total_miss"]
             improvement_pct = tuning["total_miss_improvement"] / baseline_miss if baseline_miss > 0 else 0.0
             if improvement_pct >= MIN_TUNING_IMPROVEMENT_PCT:
-                active_split = tuning["best"]["split_by_goal_cadence"]
-                active_weight = tuning["best"]["recent_weight"]
+                split_by_goal_cadence = tuning["best"]["split_by_goal_cadence"]
+                recent_weight = tuning["best"]["recent_weight"]
 
-    save_model_settings(active_split, active_weight, last_history_month, updated_at=run_date)
+    save_model_settings(split_by_goal_cadence, recent_weight, last_history_month, updated_at=run_date)
 
     forecast_summary = forecast_next_3_months(
-        rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split, run_date=run_date
+        rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence, run_date=run_date
     )
     monte_carlo_summary = monte_carlo_forecast(rows_by_category)
     ordered_snapshots = save_forecast_snapshot(
@@ -244,7 +251,10 @@ def backfill_forecast_snapshots(history_rows, start_month):
     delete_db("forecast_snapshots")
     delete_db("model_settings")
 
-    active_split, active_weight = load_model_settings(
+    split_by_goal_cadence, recent_weight = DEFAULT_SPLIT_BY_GOAL_CADENCE, DEFAULT_RECENT_WEIGHT
+    save_model_settings(
+        split_by_goal_cadence,
+        recent_weight,
         start_month.strftime("%Y-%m"),
         updated_at=shift_month(start_month, 1).isoformat(),
     )
@@ -261,9 +271,9 @@ def backfill_forecast_snapshots(history_rows, start_month):
         rows_by_category = group_by_category(window_rows)
         if window_rows and get_latest_month_spend(rows_by_category)[0] == target_month_key:
             ordered_snapshots, _ = run_forecast_snapshot_step(
-                rows_by_category, ordered_snapshots, active_split, active_weight, run_date=as_of_str
+                rows_by_category, ordered_snapshots, split_by_goal_cadence, recent_weight, run_date=as_of_str
             )
-            active_split, active_weight = load_model_settings(as_of_month.strftime("%Y-%m"))
+            split_by_goal_cadence, recent_weight = load_model_settings(as_of_month.strftime("%Y-%m"))
         target_month = shift_month(target_month, 1)
 
     return ordered_snapshots
@@ -273,7 +283,6 @@ def audit_forecast_snapshots(ordered_snapshots):
     """Score closed months against prior snapshots and evaluate matured 3-month windows."""
     months_evaluated = len(ordered_snapshots) - 1
     if months_evaluated < 1:
-        print("\nSnapshot audit -> waiting for next closed month to compare (1 snapshot saved)")
         return None
 
     # Running totals accumulated across every evaluated month in ordered_snapshots
@@ -282,7 +291,6 @@ def audit_forecast_snapshots(ordered_snapshots):
     total_model_miss = 0.0
     total_monte_carlo_miss = 0.0
     total_model_bias = 0.0
-    latest_month_comparisons = []
 
     for month_index in range(1, len(ordered_snapshots)):
         actual_monthly_spend = float(ordered_snapshots[month_index]["actual_monthly_spend"])
@@ -298,10 +306,6 @@ def audit_forecast_snapshots(ordered_snapshots):
             total_model_bias += model_miss
             if abs(model_miss) < abs(monte_carlo_miss):
                 model_wins += 1
-            if month_index == months_evaluated:
-                latest_month_comparisons.append(
-                    f"{prior_snapshot['last_history_month']} (${model_miss:+.2f} vs Monte Carlo ${monte_carlo_miss:+.2f})"
-                )
 
     avg_model_miss = round(total_model_miss / cumulative_comparisons, 2)
     avg_monte_carlo_miss = round(total_monte_carlo_miss / cumulative_comparisons, 2)
@@ -314,15 +318,6 @@ def audit_forecast_snapshots(ordered_snapshots):
         "avg_model_bias": avg_model_bias,
         "model_wins": model_wins,
     }
-
-    latest_snapshot = ordered_snapshots[-1]
-    print(
-        f"Snapshot audit ({latest_snapshot['last_history_month']} actual ${float(latest_snapshot['actual_monthly_spend']):.2f}) -> "
-        f"vs prior: {', '.join(latest_month_comparisons)}\n"
-        f"Snapshot audit overall ({cumulative_comparisons} total comparisons across {months_evaluated} months) -> "
-        f"Avg miss Model: ${avg_model_miss:.2f}/mo | Monte Carlo P50: ${avg_monte_carlo_miss:.2f}/mo | "
-        f"Bias: ${avg_model_bias:+.2f}/mo | Model wins: {model_wins}/{cumulative_comparisons}"
-    )
 
     windows_evaluated = len(ordered_snapshots) - 3
     if windows_evaluated < 1:
@@ -352,13 +347,25 @@ def audit_forecast_snapshots(ordered_snapshots):
         "band_hits_3m": band_hits,
         "band_hit_rate": round(band_hits / windows_evaluated, 4),
     })
-    print(
-        f"Matured 3m audit ({windows_evaluated} quarters) -> "
-        f"Avg miss Model: ${summary['avg_model_miss_3m']:,.2f}/3m | Monte Carlo P50: ${summary['avg_monte_carlo_miss_3m']:,.2f}/3m | "
-        f"Bias: ${summary['avg_model_bias_3m']:+,.2f}/3m | Model wins: {wins_3m}/{windows_evaluated} | "
-        f"P10-P90 hits: {band_hits}/{windows_evaluated} ({summary['band_hit_rate'] * 100:.0f}%)"
-    )
     return summary
+
+
+def print_audit_summary(audit_summary):
+    if audit_summary is None:
+        return
+    print(
+        f"Snapshot audit overall ({audit_summary['total_comparisons']} total comparisons across {audit_summary['months_evaluated']} months) -> "
+        f"Avg miss Model: ${audit_summary['avg_model_miss']:,.2f}/mo | Monte Carlo P50: ${audit_summary['avg_monte_carlo_miss']:,.2f}/mo | "
+        f"Actual - forecast: ${audit_summary['avg_model_bias']:+,.2f}/mo | Model wins: {audit_summary['model_wins']}/{audit_summary['total_comparisons']}"
+    )
+    if "windows_evaluated" in audit_summary:
+        windows_evaluated = audit_summary["windows_evaluated"]
+        print(
+            f"Matured 3m audit ({windows_evaluated} rolling 3m windows) -> "
+            f"Avg miss Model: ${audit_summary['avg_model_miss_3m']:,.2f}/3m | Monte Carlo P50: ${audit_summary['avg_monte_carlo_miss_3m']:,.2f}/3m | "
+            f"Actual - forecast: ${audit_summary['avg_model_bias_3m']:+,.2f}/3m | Model wins: {audit_summary['model_wins_3m']}/{windows_evaluated} | "
+            f"P10-P90 hits: {audit_summary['band_hits_3m']}/{windows_evaluated} ({audit_summary['band_hit_rate'] * 100:.0f}%)"
+        )
 
 
 def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cadence, recent_weight):
@@ -407,7 +414,6 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
     """Compare parameter candidates across rolling 3m windows against active config and snapshot audit."""
     max_months = max(len(rows) for rows in rows_by_category.values())
     if max_months < 12:
-        print("Forecast tuning -> need at least 12 months of history to evaluate parameter candidates")
         return None
 
     last_valid_train_months = max_months - 3
@@ -435,7 +441,6 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
                 baseline = scored
 
     if not scored_combinations:
-        print("Forecast tuning -> no valid category windows to evaluate")
         return None
 
     # Rank primarily by total monthly spend error to match snapshot-level accuracy, breaking ties by category error
@@ -444,9 +449,24 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
 
     total_miss_improvement = round(baseline["avg_total_miss"] - lowest_miss_settings["avg_total_miss"], 2)
     category_miss_improvement = round(baseline["avg_category_miss"] - lowest_miss_settings["avg_category_miss"], 2)
+
+    return {
+        "baseline": baseline,
+        "best": lowest_miss_settings,
+        "total_miss_improvement": total_miss_improvement,
+        "category_miss_improvement": category_miss_improvement,
+        "candidates": scored_combinations,
+    }
+
+
+def print_tuning_summary(tuning_result):
+    if tuning_result is None:
+        return
+    baseline = tuning_result["baseline"]
+    lowest_miss_settings = tuning_result["best"]
+    total_miss_improvement = tuning_result["total_miss_improvement"]
     baseline_miss = baseline["avg_total_miss"]
     improvement_pct = total_miss_improvement / baseline_miss if baseline_miss > 0 else 0.0
-
     print(
         f"\nForecast tuning:\n"
         f"  Current     (split={str(baseline['split_by_goal_cadence']):<5}, weight={baseline['recent_weight']}) -> "
@@ -459,11 +479,3 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
         f"Avg miss/category: ${lowest_miss_settings['avg_category_miss']:,.2f} | "
         f"Improvement: ${total_miss_improvement:+,.2f}/mo ({improvement_pct * 100:+.1f}%)"
     )
-
-    return {
-        "baseline": baseline,
-        "best": lowest_miss_settings,
-        "total_miss_improvement": total_miss_improvement,
-        "category_miss_improvement": category_miss_improvement,
-        "candidates": scored_combinations,
-    }
