@@ -1,9 +1,17 @@
 import datetime
-import random
-from statistics import median
-
+import numpy as np
+from statistics import mean, median
+from collections import defaultdict
+from itertools import product
 from allocator import is_monthly_goal
-from storage import delete_db, load_model_settings, save_forecast_snapshot, save_model_settings
+from storage import (
+    DEFAULT_RECENT_WEIGHT,
+    DEFAULT_SPLIT_BY_GOAL_CADENCE,
+    delete_db,
+    load_model_settings,
+    save_forecast_snapshot,
+    save_model_settings,
+)
 from ynab_client import MONTHS_TO_FETCH, parse_month_arg, shift_month
 
 # Forecasting, simulation & tuning settings
@@ -23,9 +31,9 @@ def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
 
     # Blend the full-window average with the most recent N months
     # Flip activity sign so spending is positive and refunds reduce total spent
-    long_avg = sum((row["activity"] * -1) for row in category_rows) / len(category_rows)
-    recent_month_rows = category_rows[-RECENT_MONTHS:]
-    recent_avg = sum((row["activity"] * -1) for row in recent_month_rows) / len(recent_month_rows)
+    spends = [row["activity"] * -1 for row in category_rows]
+    long_avg = mean(spends)
+    recent_avg = mean(spends[-RECENT_MONTHS:])
     return round((1 - recent_weight) * long_avg + recent_weight * recent_avg, 2)
 
 
@@ -86,72 +94,48 @@ def compare_3m_projections(rows_by_category, recent_weight, split_by_goal_cadenc
 
 
 def avg_category_misses(results):
-    avg_miss_long = round(sum(abs(row["actual_3m_monthly"] - row["proj_long_monthly"]) for row in results) / len(results), 2)
-    avg_miss_recent = round(sum(abs(row["actual_3m_monthly"] - row["proj_6m_monthly"]) for row in results) / len(results), 2)
-    avg_miss_model = round(sum(abs(row["miss_model"]) for row in results) / len(results), 2)
-    median_miss_model = round(median(abs(row["miss_model"]) for row in results), 2)
+    avg_miss_long = round(mean(abs(row["actual_3m_monthly"] - row["proj_long_monthly"]) for row in results), 2)
+    avg_miss_recent = round(mean(abs(row["actual_3m_monthly"] - row["proj_6m_monthly"]) for row in results), 2)
+    model_misses = [abs(row["miss_model"]) for row in results]
+    avg_miss_model = round(mean(model_misses), 2)
+    median_miss_model = round(median(model_misses), 2)
     return avg_miss_long, avg_miss_recent, avg_miss_model, median_miss_model
-
-
-def percentile(sorted_values, pct):
-    index = int((len(sorted_values) - 1) * pct)
-    return round(sorted_values[index], 2)
 
 
 def simulate_3m_spend(rows_by_category, runs=SIMULATION_RUNS, seed=SIMULATION_SEED):
     # Bootstrap-sample 3 months per category from its 18-month history to estimate total spend risk
-    rng = random.Random(seed)
-    total_runs = [0.0] * runs
-    category_risks = []
+    rng = np.random.default_rng(seed)
+    simulated_totals = np.zeros(runs)
 
-    for (category_group, category_name), category_rows in rows_by_category.items():
+    for category_rows in rows_by_category.values():
         # Clamp net-refund months to $0 so bootstrap draws represent non-negative spend
         monthly_spends = [abs(min(0, row["activity"])) for row in category_rows]
         if sum(monthly_spends) == 0:
             continue
 
-        category_runs = []
-        for i in range(runs):
-            spend_3m = sum(rng.choices(monthly_spends, k=3))
-            category_runs.append(spend_3m)
-            total_runs[i] += spend_3m
+        # Draw a (runs x 3) table of random past months, then sum across each 3-month row
+        sampled_months = rng.choice(monthly_spends, size=(runs, 3))
+        simulated_totals += sampled_months.sum(axis=1)
 
-        category_runs.sort()
-        p10 = percentile(category_runs, 0.10)
-        p50 = percentile(category_runs, 0.50)
-        p90 = percentile(category_runs, 0.90)
-        category_risks.append(
-            {
-                "category_group": category_group,
-                "category_name": category_name,
-                "p10_3m": p10,
-                "p50_3m": p50,
-                "p90_3m": p90,
-                "upside_risk_3m": round(p90 - p50, 2),
-            }
-        )
-
-    category_risks.sort(key=lambda row: row["upside_risk_3m"], reverse=True)
-
-    total_runs.sort()
-    total_summary = {
+    p10, p50, p90 = [
+        round(float(percentile_value), 2)
+        for percentile_value in np.percentile(simulated_totals, [10, 50, 90], method="lower")
+    ]
+    return {
         "runs": runs,
-        "p10": percentile(total_runs, 0.10),
-        "p50": percentile(total_runs, 0.50),
-        "p90": percentile(total_runs, 0.90),
-        "mean": round(sum(total_runs) / runs, 2),
+        "p10": p10,
+        "p50": p50,
+        "p90": p90,
+        "mean": round(float(np.mean(simulated_totals)), 2),
     }
-    return total_summary, category_risks
 
-
+# Group flat monthly rows by (category_group, category_name); return a plain dict so missing keys raise KeyError
 def group_by_category(history_rows):
-    rows_by_category = {}
+    rows_by_category = defaultdict(list)
     for row in history_rows:
         category_key = (row["category_group"], row["category_name"])
-        if category_key not in rows_by_category:
-            rows_by_category[category_key] = []
         rows_by_category[category_key].append(row)
-    return rows_by_category
+    return dict(rows_by_category)
 
 
 def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadence, run_date=None):
@@ -180,7 +164,6 @@ def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadenc
 
     forecasts.sort(key=lambda row: row["projected_next_3m"], reverse=True)
 
-    print(f"\nForecast total spend (next 3m) -> ${total_3m:,.2f} (${total_monthly:,.2f}/mo)")
     return {
         "run_date": run_date,
         "projected_monthly": round(total_monthly, 2),
@@ -189,30 +172,20 @@ def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadenc
     }
 
 
-def monte_carlo_forecast(rows_by_category):
-    total_summary, _ = simulate_3m_spend(rows_by_category)
-
-    print(
-        f"\nMonte Carlo 3m spend ({total_summary['runs']} runs) -> "
-        f"P10: ${total_summary['p10']:,.2f} | P50: ${total_summary['p50']:,.2f} | P90: ${total_summary['p90']:,.2f}"
-    )
-    return total_summary
-
-
 def get_latest_month_spend(rows_by_category):
     """Return the latest closed month (YYYY-MM) and its total spending from rows_by_category."""
-    monthly_totals = {}
+    monthly_totals = defaultdict(float)
     for category_rows in rows_by_category.values():
         for row in category_rows:
             month_key = row["month"][:7]
-            monthly_totals[month_key] = monthly_totals.get(month_key, 0.0) + (row["activity"] * -1)
+            monthly_totals[month_key] += row["activity"] * -1
     # YYYY-MM strings sort chronologically, so max() returns the latest closed month
     last_history_month = max(monthly_totals.keys())
     actual_monthly_spend = round(monthly_totals[last_history_month], 2)
     return last_history_month, actual_monthly_spend
 
 
-def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, active_weight, run_date=None):
+def run_forecast_snapshot_step(rows_by_category, prior_snapshots, split_by_goal_cadence, recent_weight, run_date=None):
     """Audit prior snapshots, adjust weights if triggered, forecast 3m, and save the snapshot."""
     last_history_month, actual_monthly_spend = get_latest_month_spend(rows_by_category)
 
@@ -221,20 +194,20 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, active_split, 
     ]
     audit_summary = audit_forecast_snapshots(snapshots_for_audit)
     if audit_summary and "windows_evaluated" in audit_summary:
-        tuning = tune_forecast_settings(rows_by_category, audit_summary, current_split=active_split, current_weight=active_weight)
+        tuning = tune_forecast_settings(rows_by_category, current_split=split_by_goal_cadence, current_weight=recent_weight)
         if tuning:
             baseline_miss = tuning["baseline"]["avg_total_miss"]
             improvement_pct = tuning["total_miss_improvement"] / baseline_miss if baseline_miss > 0 else 0.0
             if improvement_pct >= MIN_TUNING_IMPROVEMENT_PCT:
-                active_split = tuning["best"]["split_by_goal_cadence"]
-                active_weight = tuning["best"]["recent_weight"]
+                split_by_goal_cadence = tuning["best"]["split_by_goal_cadence"]
+                recent_weight = tuning["best"]["recent_weight"]
 
-    save_model_settings(active_split, active_weight, last_history_month, updated_at=run_date)
+    save_model_settings(split_by_goal_cadence, recent_weight, last_history_month, updated_at=run_date)
 
     forecast_summary = forecast_next_3_months(
-        rows_by_category, recent_weight=active_weight, split_by_goal_cadence=active_split, run_date=run_date
+        rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence, run_date=run_date
     )
-    monte_carlo_summary = monte_carlo_forecast(rows_by_category)
+    monte_carlo_summary = simulate_3m_spend(rows_by_category)
     ordered_snapshots = save_forecast_snapshot(
         forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
     )
@@ -246,7 +219,10 @@ def backfill_forecast_snapshots(history_rows, start_month):
     delete_db("forecast_snapshots")
     delete_db("model_settings")
 
-    active_split, active_weight = load_model_settings(
+    split_by_goal_cadence, recent_weight = DEFAULT_SPLIT_BY_GOAL_CADENCE, DEFAULT_RECENT_WEIGHT
+    save_model_settings(
+        split_by_goal_cadence,
+        recent_weight,
         start_month.strftime("%Y-%m"),
         updated_at=shift_month(start_month, 1).isoformat(),
     )
@@ -263,9 +239,9 @@ def backfill_forecast_snapshots(history_rows, start_month):
         rows_by_category = group_by_category(window_rows)
         if window_rows and get_latest_month_spend(rows_by_category)[0] == target_month_key:
             ordered_snapshots, _ = run_forecast_snapshot_step(
-                rows_by_category, ordered_snapshots, active_split, active_weight, run_date=as_of_str
+                rows_by_category, ordered_snapshots, split_by_goal_cadence, recent_weight, run_date=as_of_str
             )
-            active_split, active_weight = load_model_settings(as_of_month.strftime("%Y-%m"))
+            split_by_goal_cadence, recent_weight = load_model_settings(as_of_month.strftime("%Y-%m"))
         target_month = shift_month(target_month, 1)
 
     return ordered_snapshots
@@ -275,7 +251,6 @@ def audit_forecast_snapshots(ordered_snapshots):
     """Score closed months against prior snapshots and evaluate matured 3-month windows."""
     months_evaluated = len(ordered_snapshots) - 1
     if months_evaluated < 1:
-        print("\nSnapshot audit -> waiting for next closed month to compare (1 snapshot saved)")
         return None
 
     # Running totals accumulated across every evaluated month in ordered_snapshots
@@ -284,7 +259,6 @@ def audit_forecast_snapshots(ordered_snapshots):
     total_model_miss = 0.0
     total_monte_carlo_miss = 0.0
     total_model_bias = 0.0
-    latest_month_comparisons = []
 
     for month_index in range(1, len(ordered_snapshots)):
         actual_monthly_spend = float(ordered_snapshots[month_index]["actual_monthly_spend"])
@@ -300,10 +274,6 @@ def audit_forecast_snapshots(ordered_snapshots):
             total_model_bias += model_miss
             if abs(model_miss) < abs(monte_carlo_miss):
                 model_wins += 1
-            if month_index == months_evaluated:
-                latest_month_comparisons.append(
-                    f"{prior_snapshot['last_history_month']} (${model_miss:+.2f} vs Monte Carlo ${monte_carlo_miss:+.2f})"
-                )
 
     avg_model_miss = round(total_model_miss / cumulative_comparisons, 2)
     avg_monte_carlo_miss = round(total_monte_carlo_miss / cumulative_comparisons, 2)
@@ -316,15 +286,6 @@ def audit_forecast_snapshots(ordered_snapshots):
         "avg_model_bias": avg_model_bias,
         "model_wins": model_wins,
     }
-
-    latest_snapshot = ordered_snapshots[-1]
-    print(
-        f"Snapshot audit ({latest_snapshot['last_history_month']} actual ${float(latest_snapshot['actual_monthly_spend']):.2f}) -> "
-        f"vs prior: {', '.join(latest_month_comparisons)}\n"
-        f"Snapshot audit overall ({cumulative_comparisons} total comparisons across {months_evaluated} months) -> "
-        f"Avg miss Model: ${avg_model_miss:.2f}/mo | Monte Carlo P50: ${avg_monte_carlo_miss:.2f}/mo | "
-        f"Bias: ${avg_model_bias:+.2f}/mo | Model wins: {model_wins}/{cumulative_comparisons}"
-    )
 
     windows_evaluated = len(ordered_snapshots) - 3
     if windows_evaluated < 1:
@@ -354,13 +315,25 @@ def audit_forecast_snapshots(ordered_snapshots):
         "band_hits_3m": band_hits,
         "band_hit_rate": round(band_hits / windows_evaluated, 4),
     })
-    print(
-        f"Matured 3m audit ({windows_evaluated} quarters) -> "
-        f"Avg miss Model: ${summary['avg_model_miss_3m']:,.2f}/3m | Monte Carlo P50: ${summary['avg_monte_carlo_miss_3m']:,.2f}/3m | "
-        f"Bias: ${summary['avg_model_bias_3m']:+,.2f}/3m | Model wins: {wins_3m}/{windows_evaluated} | "
-        f"P10-P90 hits: {band_hits}/{windows_evaluated} ({summary['band_hit_rate'] * 100:.0f}%)"
-    )
     return summary
+
+
+def print_audit_summary(audit_summary):
+    if audit_summary is None:
+        return
+    print(
+        f"Snapshot audit overall ({audit_summary['total_comparisons']} total comparisons across {audit_summary['months_evaluated']} months) -> "
+        f"Avg miss Model: ${audit_summary['avg_model_miss']:,.2f}/mo | Monte Carlo P50: ${audit_summary['avg_monte_carlo_miss']:,.2f}/mo | "
+        f"Actual - forecast: ${audit_summary['avg_model_bias']:+,.2f}/mo | Model wins: {audit_summary['model_wins']}/{audit_summary['total_comparisons']}"
+    )
+    if "windows_evaluated" in audit_summary:
+        windows_evaluated = audit_summary["windows_evaluated"]
+        print(
+            f"Matured 3m audit ({windows_evaluated} rolling 3m windows) -> "
+            f"Avg miss Model: ${audit_summary['avg_model_miss_3m']:,.2f}/3m | Monte Carlo P50: ${audit_summary['avg_monte_carlo_miss_3m']:,.2f}/3m | "
+            f"Actual - forecast: ${audit_summary['avg_model_bias_3m']:+,.2f}/3m | Model wins: {audit_summary['model_wins_3m']}/{windows_evaluated} | "
+            f"P10-P90 hits: {audit_summary['band_hits_3m']}/{windows_evaluated} ({audit_summary['band_hit_rate'] * 100:.0f}%)"
+        )
 
 
 def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cadence, recent_weight):
@@ -405,11 +378,10 @@ def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cade
     }
 
 
-def tune_forecast_settings(rows_by_category, audit_summary, current_split, current_weight):
-    """Compare parameter candidates across rolling 3m windows against active config and snapshot audit."""
+def tune_forecast_settings(rows_by_category, current_split, current_weight):
+    """Compare parameter candidates across rolling 3m windows against active config."""
     max_months = max(len(rows) for rows in rows_by_category.values())
     if max_months < 12:
-        print("Forecast tuning -> need at least 12 months of history to evaluate parameter candidates")
         return None
 
     last_valid_train_months = max_months - 3
@@ -418,14 +390,10 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
     active_split = bool(current_split)
     active_weight = float(current_weight)
     current_settings = (active_split, active_weight)
-    setting_combinations = []
-    for split_by_cadence in TUNING_CADENCE_OPTIONS:
-        for recent_weight in TUNING_RECENT_WEIGHTS:
-            combination = (bool(split_by_cadence), float(recent_weight))
-            if combination not in setting_combinations:
-                setting_combinations.append(combination)
-    if current_settings not in setting_combinations:
-        setting_combinations.append(current_settings)
+    setting_combinations = list(dict.fromkeys([
+        *product(TUNING_CADENCE_OPTIONS, TUNING_RECENT_WEIGHTS),
+        current_settings,
+    ]))
 
     scored_combinations = []
     baseline = None
@@ -437,7 +405,6 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
                 baseline = scored
 
     if not scored_combinations:
-        print("Forecast tuning -> no valid category windows to evaluate")
         return None
 
     # Rank primarily by total monthly spend error to match snapshot-level accuracy, breaking ties by category error
@@ -446,9 +413,24 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
 
     total_miss_improvement = round(baseline["avg_total_miss"] - lowest_miss_settings["avg_total_miss"], 2)
     category_miss_improvement = round(baseline["avg_category_miss"] - lowest_miss_settings["avg_category_miss"], 2)
+
+    return {
+        "baseline": baseline,
+        "best": lowest_miss_settings,
+        "total_miss_improvement": total_miss_improvement,
+        "category_miss_improvement": category_miss_improvement,
+        "candidates": scored_combinations,
+    }
+
+
+def print_tuning_summary(tuning_result):
+    if tuning_result is None:
+        return
+    baseline = tuning_result["baseline"]
+    lowest_miss_settings = tuning_result["best"]
+    total_miss_improvement = tuning_result["total_miss_improvement"]
     baseline_miss = baseline["avg_total_miss"]
     improvement_pct = total_miss_improvement / baseline_miss if baseline_miss > 0 else 0.0
-
     print(
         f"\nForecast tuning:\n"
         f"  Current     (split={str(baseline['split_by_goal_cadence']):<5}, weight={baseline['recent_weight']}) -> "
@@ -461,11 +443,3 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
         f"Avg miss/category: ${lowest_miss_settings['avg_category_miss']:,.2f} | "
         f"Improvement: ${total_miss_improvement:+,.2f}/mo ({improvement_pct * 100:+.1f}%)"
     )
-
-    return {
-        "baseline": baseline,
-        "best": lowest_miss_settings,
-        "total_miss_improvement": total_miss_improvement,
-        "category_miss_improvement": category_miss_improvement,
-        "candidates": scored_combinations,
-    }

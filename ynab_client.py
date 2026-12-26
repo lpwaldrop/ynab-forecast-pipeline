@@ -1,6 +1,7 @@
 import datetime
 import keyring
 import ynab
+from dateutil.relativedelta import relativedelta
 
 # Fetch & filtering settings
 MONTHS_TO_FETCH = 18
@@ -12,22 +13,15 @@ EXCLUDED_GROUPS = ["Internal Master Category", "Credit Card Payments", "Savings 
 # Date & currency helpers
 def shift_month(month_date, months_delta):
     """Return the 1st of the month shifted by months_delta months."""
-    # Shift months using a 0-based month index so year boundaries wrap cleanly
-    month_index = month_date.year * 12 + (month_date.month - 1) + months_delta
-    year, month_zero_based = divmod(month_index, 12)
-    # YNAB identifies every budget month by the 1st of that month (YYYY-MM-01)
-    return datetime.date(year, month_zero_based + 1, 1)
-
+    return month_date.replace(day=1) + relativedelta(months=months_delta)
 
 def get_cutoff_month(months_back=MONTHS_TO_FETCH, reference_date=None):
     today = reference_date or datetime.date.today()
     return shift_month(today.replace(day=1), -months_back)
 
-
 def parse_month_arg(month_str):
     """Parse a YYYY-MM string into the 1st day of that month."""
     return datetime.datetime.strptime(month_str, "%Y-%m").date().replace(day=1)
-
 
 def milliunits_to_currency(value):
     # YNAB stores money in milliunits (1000 = $1.00)
@@ -35,41 +29,41 @@ def milliunits_to_currency(value):
         return None
     return round(value / 1000.0, 2)
 
-
 def currency_to_milliunits(value):
     return round(value * 1000)
 
-
 # YNAB API calls
-def fetch_budget_data(cutoff_month=None):
+def fetch_budget_data(cutoff_month):
+    # Read the YNAB API token from Windows Credential Manager and configure the client
     token = keyring.get_password("ynab", "api_token")
     if not token:
         raise ValueError("No YNAB token found in Credential Manager (service='ynab', username='api_token').")
     plan_id = "last-used"
 
-    cutoff_month = cutoff_month or get_cutoff_month()
     current_month = datetime.date.today().replace(day=1)
     configuration = ynab.Configuration(access_token=token)
 
-    rows = []
+    history_rows = []
     current_month_context = None
     with ynab.ApiClient(configuration) as api_client:
-        # Fetch the full plan in 1 API call instead of 19 separate month calls
+        # Fetch the full plan in 1 API call
         plan_response = ynab.PlansApi(api_client).get_plan_by_id(plan_id)
 
-        # YNAB leaves category_group_name blank on monthly categories, so look it up by group ID
+        # YNAB leaves category_group_name blank on monthly categories; map group IDs to names and UI display order (used for allocation priority)
         group_names = {}
         group_order = {}
-        for idx, group in enumerate(plan_response.data.plan.category_groups):
+        for group_position, group in enumerate(plan_response.data.plan.category_groups):
             group_names[group.id] = group.name
-            group_order[group.id] = idx
+            group_order[group.id] = group_position
 
+        # Keep completed months from cutoff_month up to (excluding) the current month, oldest first
         target_months = [
             month_detail for month_detail in plan_response.data.plan.months
             if cutoff_month <= month_detail.month < current_month
         ]
         target_months.sort(key=lambda month_detail: month_detail.month)
 
+        # Flatten completed months into one row per active category
         for month_detail in target_months:
             for category in month_detail.categories:
                 group_name = group_names.get(category.category_group_id, "")
@@ -78,7 +72,7 @@ def fetch_budget_data(cutoff_month=None):
                 if group_name in EXCLUDED_GROUPS:
                     continue
 
-                rows.append(
+                history_rows.append(
                     {
                         # YNAB represents each full-month rollup by the 1st of that month (YYYY-MM-01)
                         "month": month_detail.month.isoformat(),
@@ -103,22 +97,24 @@ def fetch_budget_data(cutoff_month=None):
                     }
                 )
 
+        # Build the current month's categories for affordability checks and allocation
         current_detail = next(
             (month_detail for month_detail in plan_response.data.plan.months if month_detail.month == current_month),
             None,
         )
         if current_detail is not None:
             ordered_categories = []
-            for idx, category in enumerate(current_detail.categories):
+            for category_position, category in enumerate(current_detail.categories):
                 group_name = group_names.get(category.category_group_id, "")
                 if category.deleted or category.hidden or category.name in EXCLUDED_CATEGORIES:
                     continue
                 if group_name in EXCLUDED_GROUPS:
                     continue
+                # Store each active category as (group_position, category_position, data_dict) so it can be sorted below
                 ordered_categories.append(
                     (
                         group_order.get(category.category_group_id, len(group_order)),
-                        idx,
+                        category_position,
                         {
                             "category_id": str(category.id),
                             "category_group": group_name,
@@ -135,6 +131,7 @@ def fetch_budget_data(cutoff_month=None):
                         },
                     )
                 )
+            # Sort by (group_order, category_position) to match YNAB's top-to-bottom order, then unwrap each dict
             ordered_categories.sort(key=lambda item: (item[0], item[1]))
             current_month_context = {
                 "month": current_detail.month,
@@ -142,13 +139,7 @@ def fetch_budget_data(cutoff_month=None):
                 "categories": [item[2] for item in ordered_categories],
             }
 
-    return rows, current_month_context
-
-
-def export_budget_history(cutoff_month=None):
-    history_rows, _ = fetch_budget_data(cutoff_month=cutoff_month)
-    return history_rows
-
+    return history_rows, current_month_context
 
 def fetch_monthly_income_baseline(target_year, income_payees=INCOME_PAYEES, plan_id="last-used"):
     token = keyring.get_password("ynab", "api_token")
@@ -176,11 +167,9 @@ def fetch_monthly_income_baseline(target_year, income_payees=INCOME_PAYEES, plan
 
     return round(total / 12.0, 2)
 
-
 def apply_monthly_allocation(allocation_plan, month, plan_id="last-used"):
     changes = [row for row in allocation_plan if row["new_budgeted"] != row["old_budgeted"]]
     if not changes:
-        print("No allocation changes to apply to YNAB.")
         return 0
     token = keyring.get_password("ynab", "api_token")
     if not token:
@@ -192,5 +181,4 @@ def apply_monthly_allocation(allocation_plan, month, plan_id="last-used"):
                 category=ynab.SaveMonthCategory(budgeted=currency_to_milliunits(row["new_budgeted"]))
             )
             categories_api.update_month_category(plan_id, month, row["category_id"], body)
-    print(f"Applied {len(changes)} allocation update(s) to YNAB for {month.isoformat()}.")
     return len(changes)

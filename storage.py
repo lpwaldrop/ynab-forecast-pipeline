@@ -7,6 +7,9 @@ SCRIPT_FOLDER = Path(__file__).resolve().parent
 OUTPUT_FOLDER = SCRIPT_FOLDER.joinpath("outputs")
 DB_FILENAME = "ynab_forecast.db"
 
+# Default initial model settings (used when model_settings is empty)
+DEFAULT_SPLIT_BY_GOAL_CADENCE = True
+DEFAULT_RECENT_WEIGHT = 0.0
 
 def get_db_connection():
     OUTPUT_FOLDER.mkdir(exist_ok=True)
@@ -100,7 +103,7 @@ def save_model_settings(split_by_goal_cadence, recent_weight, updated_for_month,
     )
 
 
-def load_model_settings(updated_for_month, updated_at=None):
+def load_model_settings(updated_for_month):
     """Return the latest (split_by_goal_cadence, recent_weight) from model_settings."""
     conn = get_db_connection()
     row = conn.execute(
@@ -115,13 +118,11 @@ def load_model_settings(updated_for_month, updated_at=None):
     ).fetchone()
     conn.close()
     if row is None:
-        split_by_goal_cadence = True
-        recent_weight = 0.0
+        split_by_goal_cadence, recent_weight = DEFAULT_SPLIT_BY_GOAL_CADENCE, DEFAULT_RECENT_WEIGHT
         save_model_settings(
             split_by_goal_cadence,
             recent_weight,
             updated_for_month,
-            updated_at=updated_at,
         )
         return split_by_goal_cadence, recent_weight
     return bool(row["split_by_goal_cadence"]), float(row["recent_weight"])
@@ -165,5 +166,4 @@ def save_forecast_snapshot(
 
     write_db("forecast_snapshots", [snapshot], "last_history_month")
     ordered_snapshots = list(load_forecast_snapshots().values())
-    print(f"\nSaved forecast snapshot ({last_history_month}) -> {DB_FILENAME} ({len(ordered_snapshots)} total)")
     return ordered_snapshots

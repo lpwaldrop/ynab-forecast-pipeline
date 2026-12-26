@@ -1,3 +1,5 @@
 ynab==5.0.0
 keyring==25.7.0
 pytest==9.2.0
+python-dateutil==4.0.0
+numpy==2.5.4
