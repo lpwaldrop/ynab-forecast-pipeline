@@ -90,7 +90,7 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 
 | # | Module & Function(s) | What It Does |
 | --- | --- | --- |
-| 1 | `ynab_client`: `fetch_budget_data()` / `export_budget_history()` | Reads token from `keyring`, fetches the full plan in one call, returns `(history_rows, current_month_context)` (including `goal_cadence_frequency`, `goal_target_month`, and `goal_target`); `export_budget_history()` wraps it to return just `history_rows`. |
+| 1 | `ynab_client`: `fetch_budget_data()` | Reads token from `keyring`, fetches the full plan in one call, and returns `(history_rows, current_month_context)` (including `goal_cadence_frequency`, `goal_target_month`, and `goal_target`). |
 | 2 | `forecast`: `group_by_category()` | Groups flat monthly rows into a dict keyed by `(category_group, category_name)`. |
 | 3 | `forecast`: `forecast_next_3_months()` | Applies `project_monthly_spend()` (using `is_monthly_goal()` to distinguish `1/1` from `1/6`) to all 18 months for active categories, multiplies by 3 for `projected_next_3m`, and returns totals plus per-category `categories` rows. |
 | 4 | `forecast`: `monte_carlo_forecast()` | Runs `simulate_3m_spend()` (`10,000` bootstrap draws of 3 monthly spends per category) and computes `P10` / `P50` / `P90` totals. |

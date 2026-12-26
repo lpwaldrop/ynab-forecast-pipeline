@@ -1,6 +1,5 @@
 import argparse
 import datetime
-
 from allocator import (
     can_apply_to_ynab,
     cap_forecasts_with_goals,
@@ -57,8 +56,12 @@ def parse_arguments(argv=None):
 
 def main():
     arguments = parse_arguments()
-    cutoff_month = shift_month(arguments.backfill_snapshots, -(MONTHS_TO_FETCH - 1)) if arguments.backfill_snapshots else None
-    history_rows, current_ctx = fetch_budget_data(cutoff_month=cutoff_month)
+    cutoff_month = (
+        shift_month(arguments.backfill_snapshots, -(MONTHS_TO_FETCH - 1)) 
+        if arguments.backfill_snapshots 
+        else get_cutoff_month()
+    )
+    history_rows, current_month_context = fetch_budget_data(cutoff_month=cutoff_month)
     if not history_rows:
         print("No completed budget history rows found.")
         raise SystemExit
@@ -77,7 +80,7 @@ def main():
         active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
         capped_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
         limit_by_key = {(r["category_group"], r["category_name"]): r["projected_next_3m"] for r in capped_forecasts}
-        current_categories = current_ctx["categories"] if current_ctx else []
+        current_categories = current_month_context["categories"] if current_month_context else []
         match = next((cat for cat in current_categories if cat["category_name"].lower() == category_name.lower()), None)
         if match is None:
             print(f"Category not found: {category_name}")
@@ -113,7 +116,7 @@ def main():
             for c in forecast_summary["categories"]
         }
         updated_goals = []
-        current_categories = current_ctx["categories"] if current_ctx else []
+        current_categories = current_month_context["categories"] if current_month_context else []
         for cat in current_categories:
             if cat["category_name"] not in SPENDING_GOAL_CATEGORIES:
                 continue
@@ -163,15 +166,15 @@ def main():
         if updated_goals:
             save_spending_goals(updated_goals)
 
-        if current_ctx is not None:
+        if current_month_context is not None:
             active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
             alloc_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
             alloc_plan, starting_ready_to_assign, ending_ready_to_assign = plan_monthly_allocation(
-                current_ctx["categories"], alloc_forecasts, current_ctx["to_be_budgeted"]
+                current_month_context["categories"], alloc_forecasts, current_month_context["to_be_budgeted"]
             )
             print_allocation_preview(alloc_plan, starting_ready_to_assign, ending_ready_to_assign)
             if can_apply_to_ynab(arguments.apply):
-                apply_monthly_allocation(alloc_plan, current_ctx["month"])
+                apply_monthly_allocation(alloc_plan, current_month_context["month"])
 
     audit_summary = audit_forecast_snapshots(ordered_snapshots)
     next_month = shift_month(parse_month_arg(ordered_snapshots[-1]["last_history_month"]), 1).strftime("%Y-%m")

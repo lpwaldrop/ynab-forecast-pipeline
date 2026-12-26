@@ -1,7 +1,7 @@
 import datetime
 import random
 from statistics import median
-
+from collections import defaultdict
 from allocator import is_monthly_goal
 from storage import delete_db, load_model_settings, save_forecast_snapshot, save_model_settings
 from ynab_client import MONTHS_TO_FETCH, parse_month_arg, shift_month
@@ -143,15 +143,13 @@ def simulate_3m_spend(rows_by_category, runs=SIMULATION_RUNS, seed=SIMULATION_SE
     }
     return total_summary, category_risks
 
-
+# Group flat monthly rows by (category_group, category_name); return a plain dict so missing keys raise KeyError
 def group_by_category(history_rows):
-    rows_by_category = {}
+    rows_by_category = defaultdict(list)
     for row in history_rows:
         category_key = (row["category_group"], row["category_name"])
-        if category_key not in rows_by_category:
-            rows_by_category[category_key] = []
         rows_by_category[category_key].append(row)
-    return rows_by_category
+    return dict(rows_by_category)
 
 
 def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadence, run_date=None):

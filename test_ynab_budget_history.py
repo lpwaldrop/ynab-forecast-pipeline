@@ -22,6 +22,7 @@ from forecast import (
     backfill_forecast_snapshots,
     compare_3m_projections,
     get_latest_month_spend,
+    group_by_category,
     project_monthly_spend,
     run_forecast_snapshot_step,
     simulate_3m_spend,
@@ -789,3 +790,21 @@ def test_check_affordability_cases():
     assert deficit["target_amount"] == 500.0
     assert deficit["months_needed"] is None
     assert deficit["target_date"] is None
+
+
+def test_group_by_category():
+    rows = [
+        {"category_group": "Group A", "category_name": "Category A", "month": "2026-01-01"},
+        {"category_group": "Group A", "category_name": "Category B", "month": "2026-01-01"},
+        {"category_group": "Group A", "category_name": "Category A", "month": "2026-02-01"},
+    ]
+    grouped = group_by_category(rows)
+
+    assert type(grouped) is dict
+    assert grouped == {
+        ("Group A", "Category A"): [rows[0], rows[2]],
+        ("Group A", "Category B"): [rows[1]],
+    }
+    with pytest.raises(KeyError):
+        _ = grouped[("Group A", "Missing")]
+    assert group_by_category([]) == {}
