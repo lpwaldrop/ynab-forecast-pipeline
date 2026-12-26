@@ -14,7 +14,8 @@ A Python pipeline for forecasting where money is spent and using that forecast t
 | [allocator.py](allocator.py) | Goal cadence helpers, live-update date guard, dynamic spending-goal updates, 3-pass rolling 3-month allocation logic, and read-only purchase affordability checks | `ynab_client` |
 | [ynab_client.py](ynab_client.py) | Date/currency helpers, YNAB plan fetch, prior-year income baseline fetch, and month category PATCH writes | stdlib, `keyring`, `ynab`, `python-dateutil` |
 | [forecast.py](forecast.py) | Category projections, Monte Carlo bootstrap simulation, snapshot auditing, backfill replay, and closed-loop tuning | `storage`, `allocator`, `ynab_client`, `numpy` |
-| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_arguments()`, `main()`) wiring the pipeline together | all four modules |
+| [hub.py](hub.py) | Stdlib-only local web server (`127.0.0.1`) serving the read-only purchase affordability form (`--hub`) | `allocator`, stdlib |
+| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_arguments()`, `build_affordability_context()`, `main()`) wiring the pipeline together | all modules |
 | [test_ynab_budget_history.py](test_ynab_budget_history.py) | Unit and synthetic end-to-end tests | all modules |
 
 ---
@@ -40,10 +41,11 @@ python ynab_budget_history.py                              # Run full pipeline (
 python ynab_budget_history.py --apply                      # Apply allocation updates (blocked before 2027-01-01)
 python ynab_budget_history.py --backfill-snapshots 2025-10 # Rebuild snapshots from YYYY-MM
 python ynab_budget_history.py --check-purchase Shopping 600 # Read-only affordability check
+python ynab_budget_history.py --hub                        # Local browser UI at http://127.0.0.1:4400
 python -m pytest --verbose                                 # Run all unit tests
 ```
 
-`--apply`, `--backfill-snapshots`, and `--check-purchase` are mutually exclusive (pass at most one per run).
+`--apply`, `--backfill-snapshots`, `--check-purchase`, and `--hub` are mutually exclusive (pass at most one per run).
 
 ---
 
@@ -94,6 +96,7 @@ flowchart TD
     S1["1. Parse CLI<br/>args"] --> S2["2. Fetch YNAB<br/>plan data"]
     S2 --> Branch{"CLI Mode"}
     Branch -->|"check-purchase"| S8A["Forecast +<br/>affordability<br/>check"]
+    Branch -->|"hub"| S8H["Forecast +<br/>local web hub"]
     Branch -->|"backfill"| S6["Replay monthly<br/>snapshots"]
     Branch -->|"run / --apply"| S3["Group history<br/>& load DB"]
     S3 --> S4["Snapshot step:<br/>audit, tune,<br/>save"]
