@@ -46,13 +46,14 @@ SPENDING_GOAL_CATEGORIES = ["Shopping"]
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--backfill-snapshots", type=parse_month_arg, metavar="YYYY-MM",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--apply", action="store_true",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--check-purchase", nargs=2, metavar=("CATEGORY", "AMOUNT"),
     )
     return parser.parse_args(argv)
@@ -70,30 +71,6 @@ def main():
         print("No completed budget history rows found.")
         raise SystemExit
 
-    if arguments.check_purchase:
-        category_name, amount_str = arguments.check_purchase
-        amount = float(amount_str)
-        rows_by_category = group_by_category(history_rows)
-        last_history_month, _ = get_latest_month_spend(rows_by_category)
-        split_by_goal_cadence, recent_weight = load_model_settings(last_history_month)
-        forecast_summary = forecast_next_3_months(rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence)
-        target_year = datetime.date.today().year - 1
-        baseline_income = fetch_monthly_income_baseline(target_year)
-        income_gap = round(baseline_income - forecast_summary["projected_monthly"], 2)
-        goals_by_key = {(g["category_group"], g["category_name"]): g for g in load_spending_goals()}
-        active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
-        capped_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
-        limit_by_key = {(r["category_group"], r["category_name"]): r["projected_next_3m"] for r in capped_forecasts}
-        current_categories = current_month_context["categories"] if current_month_context else []
-        match = next((cat for cat in current_categories if cat["category_name"].lower() == category_name.lower()), None)
-        if match is None:
-            print(f"Category not found: {category_name}")
-            raise SystemExit(1)
-        limit_3m = limit_by_key.get((match["category_group"], match["category_name"]), 0.0)
-        result = check_affordability(match, limit_3m, amount, income_gap)
-        print_affordability_result(result)
-        return
-
     if arguments.backfill_snapshots:
         ordered_snapshots = backfill_forecast_snapshots(history_rows, arguments.backfill_snapshots)
         print(f"\nBackfilled {len(ordered_snapshots)} forecast snapshots -> {DB_FILENAME}")
@@ -103,6 +80,28 @@ def main():
         rows_by_category = group_by_category(history_rows)
         last_history_month, _ = get_latest_month_spend(rows_by_category)
         split_by_goal_cadence, recent_weight = load_model_settings(last_history_month)
+
+        if arguments.check_purchase:
+            category_name, amount_str = arguments.check_purchase
+            amount = float(amount_str)
+            forecast_summary = forecast_next_3_months(rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence)
+            target_year = datetime.date.today().year - 1
+            baseline_income = fetch_monthly_income_baseline(target_year)
+            income_gap = round(baseline_income - forecast_summary["projected_monthly"], 2)
+            goals_by_key = {(g["category_group"], g["category_name"]): g for g in load_spending_goals()}
+            active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
+            capped_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
+            limit_by_key = {(r["category_group"], r["category_name"]): r["projected_next_3m"] for r in capped_forecasts}
+            current_categories = current_month_context["categories"] if current_month_context else []
+            match = next((cat for cat in current_categories if cat["category_name"].lower() == category_name.lower()), None)
+            if match is None:
+                print(f"Category not found: {category_name}")
+                raise SystemExit(1)
+            limit_3m = limit_by_key.get((match["category_group"], match["category_name"]), 0.0)
+            result = check_affordability(match, limit_3m, amount, income_gap)
+            print_affordability_result(result)
+            return
+
         existing_snapshots = load_forecast_snapshots()
         prior_snapshots = [existing_snapshots[m] for m in sorted(existing_snapshots) if m < last_history_month]
         ordered_snapshots, forecast_summary = run_forecast_snapshot_step(rows_by_category, prior_snapshots, split_by_goal_cadence, recent_weight)

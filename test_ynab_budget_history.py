@@ -494,6 +494,14 @@ def test_parse_arguments_backfill_validation():
     with pytest.raises(SystemExit):
         parse_arguments(["--backfill-snapshots", "2025-13"])
 
+    for conflicting_args in (
+        ["--backfill-snapshots", "2025-10", "--check-purchase", "Eating Out", "600"],
+        ["--backfill-snapshots", "2025-10", "--apply"],
+        ["--check-purchase", "Eating Out", "600", "--apply"],
+    ):
+        with pytest.raises(SystemExit):
+            parse_arguments(conflicting_args)
+
 
 def test_model_settings_keeps_month_history(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
