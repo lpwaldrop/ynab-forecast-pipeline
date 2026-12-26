@@ -226,7 +226,7 @@ Forecast tuning:
 - **Data cleaning beat model complexity:** Filtering hidden/retired categories, outliers, income (`Internal Master Category`), and `Credit Card Payments` cut mean backtest error by **64%**.
 - **Simple cadence-hybrid model won:** For budgets heavy in annual/irregular goals, long-term `15m Avg` reduced mean error by **22%** vs. `6m Avg` and outperformed `70/30` blends and same-3m-last-year. Pairing full history for annual/irregular categories with the 6-month average for monthly goals (`1/1`) outperformed pure `6m Avg` across every walk-forward season.
 - **Two complementary signals:** Use the 18-month average for setting baseline goal targets, and watch the 6-month average in tooltips to spot steady upward drift.
-- **2025-10 to 2026-11 backfill insight (14 snapshots, 11 rolling 3m windows):** `P10–P90` hit `45%` (`5/11`) during 2026's spending shift. After adding the 5% tuning improvement gate and `10,000` Monte Carlo runs, closed-loop tuning settled on `(split=False, weight=0.5)` going into 2027, cutting 3-month error by **14.2%** vs. Monte Carlo `P50` (winning `9/11` rolling 3m windows).
+- **2025-10 to 2026-11 backfill insight (14 snapshots, 11 rolling 3m windows):** `P10–P90` hit `45%` (`5/11`) during 2026's spending shift. After adding the 5% tuning improvement gate and `10,000` Monte Carlo runs, closed-loop tuning settled on `(split=False, weight=0.5)` going into 2027, cutting 3-month error by **14.0%** vs. Monte Carlo `P50` (winning `9/11` rolling 3m windows).
 
 ---
 
