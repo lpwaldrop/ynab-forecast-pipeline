@@ -1,14 +1,13 @@
 import html
 import json
+import textwrap
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
-
 from allocator import check_affordability
 
 DEFAULT_HUB_HOST = "127.0.0.1"
 DEFAULT_HUB_PORT = 4400
-
 
 def build_hub_html(current_categories, income_gap):
     option_lines = []
@@ -22,63 +21,64 @@ def build_hub_html(current_categories, income_gap):
             f"{escaped_group} / {escaped_name}"
             f"</option>"
         )
-    options_html = "\n".join(option_lines)
+    options_html = "".join(option_lines)
     income_gap_text = f"${income_gap:+,.2f}/mo"
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>YNAB Affordability Hub</title>
-  <style>
-    body {{ max-width: 640px; margin: 40px auto; padding: 0 16px; text-align: center; font-family: system-ui, sans-serif; }}
-    h1 {{ font-size: 1.4rem; }}
-    pre {{ text-align: left; white-space: pre-wrap; }}
-  </style>
-</head>
-<body>
-  <h1>Purchase Affordability Check</h1>
-  <p>Income gap: {income_gap_text} (restart to refresh)</p>
-  <form id="check-form">
-    <select id="category-select" required>{options_html}</select>
-    <input id="amount-input" type="number" step="0.01" min="0.01" placeholder="Amount" required>
-    <button type="submit">Check</button>
-  </form>
-  <pre id="result"></pre>
-  <script>
-    const resultBox = document.getElementById("result");
-    document.getElementById("check-form").addEventListener("submit", async (event) => {{
-      event.preventDefault();
-      const select = document.getElementById("category-select");
-      const selected = select.options[select.selectedIndex];
-      const params = new URLSearchParams({{
-        group: selected.dataset.group,
-        category: selected.dataset.name,
-        amount: document.getElementById("amount-input").value,
-      }});
-      const response = await fetch("/check?" + params.toString());
-      const data = await response.json();
-      if (!response.ok) {{
-        resultBox.textContent = data.error;
-        return;
-      }}
-      const lines = [
-        `${{data.category_group}} / ${{data.category_name}} — $${{data.amount.toFixed(2)}} -> ${{data.can_afford ? "YES" : "NO"}}`,
-        `Balance: $${{data.balance.toFixed(2)}} -> $${{data.category_remaining_after.toFixed(2)}} (2m normal: $${{data.normal_remaining_2m.toFixed(2)}}, 3m limit: $${{data.limit_3m.toFixed(2)}})`,
-        `Income gap: ${{data.income_gap.toFixed(2)}}/mo`,
-        ...data.reasons.map((reason) => `Reason: ${{reason}}`),
-      ];
-      if (!data.can_afford) {{
-        lines.push(data.months_needed !== null
-          ? `Suggested savings goal: $${{data.target_amount.toFixed(2)}} (save $${{data.monthly_available.toFixed(2)}}/mo -> ${{data.months_needed}} month(s), target ${{data.target_date}})`
-          : `Suggested savings goal: $${{data.target_amount.toFixed(2)}} (no target date until income exceeds projected spend)`);
-      }}
-      resultBox.textContent = lines.join("\\n");
-    }});
-  </script>
-</body>
-</html>
-"""
+    return textwrap.dedent(f"""\
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>YNAB Affordability Hub</title>
+          <style>
+            body {{ max-width: 640px; margin: 40px auto; padding: 0 16px; text-align: center; font-family: system-ui, sans-serif; }}
+            h1 {{ font-size: 1.4rem; }}
+            pre {{ text-align: left; white-space: pre-wrap; }}
+          </style>
+        </head>
+        <body>
+          <h1>Purchase Affordability Check</h1>
+          <p>Income gap: {income_gap_text} (restart to refresh)</p>
+          <form id="check-form">
+            <select id="category-select" required>{options_html}</select>
+            <input id="amount-input" type="number" step="0.01" min="0.01" placeholder="Amount" required>
+            <button type="submit">Check</button>
+          </form>
+          <pre id="result"></pre>
+          <script>
+            const resultBox = document.getElementById("result");
+            document.getElementById("check-form").addEventListener("submit", async (event) => {{
+              event.preventDefault();
+              const select = document.getElementById("category-select");
+              const selected = select.options[select.selectedIndex];
+              const params = new URLSearchParams({{
+                group: selected.dataset.group,
+                category: selected.dataset.name,
+                amount: document.getElementById("amount-input").value,
+              }});
+              const response = await fetch("/check?" + params.toString());
+              const data = await response.json();
+              if (!response.ok) {{
+                resultBox.textContent = data.error;
+                return;
+              }}
+              const lines = [
+                `${{data.category_group}} / ${{data.category_name}} — $${{data.amount.toFixed(2)}} -> ${{data.can_afford ? "YES" : "NO"}}`,
+                `Balance: $${{data.balance.toFixed(2)}} -> $${{data.category_remaining_after.toFixed(2)}} (2m normal: $${{data.normal_remaining_2m.toFixed(2)}}, 3m limit: $${{data.limit_3m.toFixed(2)}})`,
+                `Income gap: ${{data.income_gap.toFixed(2)}}/mo`,
+                ...data.reasons.map((reason) => `Reason: ${{reason}}`),
+              ];
+              if (!data.can_afford) {{
+                lines.push(data.months_needed !== null
+                  ? `Suggested savings goal: $${{data.target_amount.toFixed(2)}} (save $${{data.monthly_available.toFixed(2)}}/mo -> ${{data.months_needed}} month(s), target ${{data.target_date}})`
+                  : `Suggested savings goal: $${{data.target_amount.toFixed(2)}} (no target date until income exceeds projected spend)`);
+              }}
+              resultBox.textContent = lines.join("\\n");
+            }});
+          </script>
+        </body>
+        </html>
+    """)
 
 def make_hub_handler(current_categories, limit_by_key, income_gap):
     categories_by_key = {
