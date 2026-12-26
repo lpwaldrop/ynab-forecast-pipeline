@@ -174,11 +174,11 @@ def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadenc
 
 def get_latest_month_spend(rows_by_category):
     """Return the latest closed month (YYYY-MM) and its total spending from rows_by_category."""
-    monthly_totals = {}
+    monthly_totals = defaultdict(float)
     for category_rows in rows_by_category.values():
         for row in category_rows:
             month_key = row["month"][:7]
-            monthly_totals[month_key] = monthly_totals.get(month_key, 0.0) + (row["activity"] * -1)
+            monthly_totals[month_key] += row["activity"] * -1
     # YYYY-MM strings sort chronologically, so max() returns the latest closed month
     last_history_month = max(monthly_totals.keys())
     actual_monthly_spend = round(monthly_totals[last_history_month], 2)

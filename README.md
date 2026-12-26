@@ -272,7 +272,7 @@ Automate the start-of-year target reset (independent of monthly rolling assignme
 Plain-English topics to review end-to-end later:
 
 1. **Simple averages + cadence split (`recent_weight`, `split_by_goal_cadence`):** Why monthly bills use 6m while annual/irregular categories use 18m.
-2. **Multiple walk-forward windows (`9m` / `12m` / `15m`):** Avoiding overfitting to one lucky or unlucky quarter.
-3. **Error metrics:** `avg_total_miss` (overall budget accuracy), `avg_category_miss` (catches canceling errors), `median_category_miss` (typical category, outlier-resistant), and `bias` (systematic over/under-forecasting).
+2. **Multiple walk-forward windows (`9m` / `12m` / `15m`):** Avoiding overfitting to one lucky or unlucky rolling 3m window.
+3. **Error metrics:** `avg_total_miss` (overall budget accuracy), `avg_category_miss` (catches canceling errors), `median_category_miss` (typical category, outlier-resistant), and `bias` (printed as `Actual - forecast`; systematic over/under-forecasting).
 4. **Monte Carlo (`simulate_3m_spend`, `P10 / P50 / P90`):** Why 10,000 random 3-month draws capture realistic ranges without assuming a bell curve.
 5. **Audit vs. tuning gate:** Why a 5% improvement margin (`MIN_TUNING_IMPROVEMENT_PCT`) prevents noisy setting switches while `audit_forecast_snapshots()` tracks `P50` and `P10–P90` health.
