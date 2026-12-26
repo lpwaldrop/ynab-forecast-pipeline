@@ -89,14 +89,14 @@ python -m pytest --verbose                                 # Run all unit tests
 
 ```mermaid
 flowchart TD
-    S1["1. Parse CLI args"] --> S2["2. Fetch YNAB plan"]
+    S1["1. Parse CLI<br/>args"] --> S2["2. Fetch YNAB<br/>plan data"]
     S2 --> Branch{"CLI Mode"}
-    Branch -->|"--check-purchase"| S8A["Forecast +<br/>affordability check"]
-    Branch -->|"--backfill-snapshots"| S6["Replay monthly<br/>snapshots"]
-    Branch -->|"Default / --apply"| S3["Group history &<br/>load DB state"]
-    S3 --> S4["Snapshot step:<br/>audit, tune, save"]
-    S4 --> S5["Print forecast &<br/>snapshot summary"]
-    S5 --> S7["Income, goals,<br/>allocation & --apply"]
+    Branch -->|"check-purchase"| S8A["Forecast +<br/>affordability<br/>check"]
+    Branch -->|"backfill"| S6["Replay monthly<br/>snapshots"]
+    Branch -->|"run / --apply"| S3["Group history<br/>& load DB"]
+    S3 --> S4["Snapshot step:<br/>audit, tune,<br/>save"]
+    S4 --> S5["Print forecast<br/>& snapshot<br/>summary"]
+    S5 --> S7["Income, goals,<br/>allocation &<br/>--apply"]
     S6 --> S8B["Final audit<br/>& summary"]
     S7 --> S8B
     S8B --> S8C["Final tuning<br/>& summary"]
