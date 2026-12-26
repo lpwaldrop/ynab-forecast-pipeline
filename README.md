@@ -43,6 +43,8 @@ python ynab_budget_history.py --check-purchase Shopping 600 # Read-only affordab
 python -m pytest --verbose                                 # Run all unit tests
 ```
 
+`--apply`, `--backfill-snapshots`, and `--check-purchase` are mutually exclusive (pass at most one per run).
+
 ---
 
 ## Configuration Constants
