@@ -1,6 +1,7 @@
 import datetime
 import random
 import sqlite3
+from statistics import mean
 from types import SimpleNamespace
 import pytest
 import forecast
@@ -21,6 +22,7 @@ from forecast import (
     avg_category_misses,
     backfill_forecast_snapshots,
     compare_3m_projections,
+    forecast_next_3_months,
     get_latest_month_spend,
     group_by_category,
     project_monthly_spend,
@@ -137,21 +139,21 @@ def test_avg_category_misses_median_vs_mean():
 
 
 def test_simulate_3m_spend_constant_and_spiky():
-    rows_by_category = {
+    constant_rows = {
         ("Bills", "Internet"): make_rows([-100.0] * 6),
-        ("Home", "Repairs"): make_rows([-100.0] * 5 + [-500.0]),
         ("Unused", "Zero"): make_rows([0.0] * 6),
     }
-    total_summary, category_risks = simulate_3m_spend(rows_by_category, runs=500, seed=42)
+    constant_summary = simulate_3m_spend(constant_rows, runs=500, seed=42)
+    assert (constant_summary["p10"], constant_summary["p50"], constant_summary["p90"], constant_summary["mean"]) == (300.0, 300.0, 300.0, 300.0)
 
-    assert len(category_risks) == 2
-    assert total_summary["p10"] <= total_summary["p50"] <= total_summary["p90"]
-    # Spiky category should rank first by upside_risk_3m; constant category has zero upside risk
-    assert category_risks[0]["category_name"] == "Repairs"
-    assert category_risks[0]["upside_risk_3m"] > 0
-    assert category_risks[1]["category_name"] == "Internet"
-    assert (category_risks[1]["p10_3m"], category_risks[1]["p50_3m"], category_risks[1]["p90_3m"]) == (300.0, 300.0, 300.0)
-    assert category_risks[1]["upside_risk_3m"] == 0.0
+    spiky_rows = {
+        **constant_rows,
+        ("Home", "Repairs"): make_rows([-100.0] * 5 + [-500.0]),
+    }
+    total_summary = simulate_3m_spend(spiky_rows, runs=500, seed=42)
+    assert total_summary["p10"] <= total_summary["p50"] < total_summary["p90"]
+    assert total_summary["p50"] >= 600.0
+    assert simulate_3m_spend(spiky_rows, runs=500, seed=42) == total_summary
 
 
 def test_synthetic_budget_pipeline_end_to_end():
@@ -193,8 +195,13 @@ def test_synthetic_budget_pipeline_end_to_end():
     total_3m = sum(round(project_monthly_spend(rows, recent_weight=0.0, split_by_goal_cadence=True) * 3, 2) for rows in rows_by_category.values())
     assert total_3m == 9408.18
 
-    total_summary, _ = simulate_3m_spend(rows_by_category)
-    assert (total_summary["p10"], total_summary["p50"], total_summary["p90"]) == (8343.79, 9154.72, 10392.75)
+    total_summary = simulate_3m_spend(rows_by_category)
+    assert (total_summary["p10"], total_summary["p50"], total_summary["p90"]) == (8342.73, 9129.57, 10403.96)
+    expected_3m_mean = 3 * sum(
+        mean(abs(min(0, row["activity"])) for row in rows)
+        for rows in rows_by_category.values()
+    )
+    assert abs(total_summary["mean"] - expected_3m_mean) / expected_3m_mean < 0.01
 
 
 def test_save_forecast_snapshot_creates_appends_and_upserts(tmp_path, monkeypatch):
@@ -275,7 +282,7 @@ def test_get_latest_month_spend():
 
 def test_tune_forecast_settings_insufficient_history():
     short_rows = {("Bills", "Internet"): make_rows([-100.0] * 11)}
-    assert tune_forecast_settings(short_rows, None, current_split=True, current_weight=0.0) is None
+    assert tune_forecast_settings(short_rows, current_split=True, current_weight=0.0) is None
 
 
 def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger():
@@ -304,7 +311,7 @@ def test_tune_forecast_settings_ranks_candidates_and_checks_snapshot_trigger():
     }
 
     # Set a suboptimal baseline (split=False, weight=0.5) so tuning finds a clear improvement
-    tuning_result = tune_forecast_settings(rows_by_category, None, current_split=False, current_weight=0.5)
+    tuning_result = tune_forecast_settings(rows_by_category, current_split=False, current_weight=0.5)
 
     assert tuning_result is not None
     assert "tuning_triggered" not in tuning_result
@@ -321,6 +328,7 @@ def test_shift_month_and_get_cutoff_month():
     assert shift_month(datetime.date(2025, 11, 1), -18) == datetime.date(2024, 5, 1)
     assert shift_month(datetime.date(2026, 1, 1), -1) == datetime.date(2025, 12, 1)
     assert shift_month(datetime.date(2025, 12, 1), 1) == datetime.date(2026, 1, 1)
+    assert shift_month(datetime.date(2026, 1, 31), 1) == datetime.date(2026, 2, 1)
     assert shift_month(datetime.date(2026, 1, 31), 1) == datetime.date(2026, 2, 1)
     assert get_cutoff_month(months_back=18, reference_date=datetime.date(2025, 11, 15)) == datetime.date(2024, 5, 1)
 
@@ -808,3 +816,12 @@ def test_group_by_category():
     with pytest.raises(KeyError):
         _ = grouped[("Group A", "Missing")]
     assert group_by_category([]) == {}
+
+
+def test_forecast_next_3_months_is_silent(capsys):
+    rows_by_category = {("Group A", "Category A"): make_rows([-100.0] * 6)}
+    summary = forecast_next_3_months(rows_by_category, recent_weight=0.0, split_by_goal_cadence=True)
+
+    assert summary["projected_monthly"] == 100.0
+    assert summary["projected_next_3m"] == 300.0
+    assert capsys.readouterr().out == ""

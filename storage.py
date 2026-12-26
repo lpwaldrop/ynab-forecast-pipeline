@@ -166,5 +166,4 @@ def save_forecast_snapshot(
 
     write_db("forecast_snapshots", [snapshot], "last_history_month")
     ordered_snapshots = list(load_forecast_snapshots().values())
-    print(f"\nSaved forecast snapshot ({last_history_month}) -> {DB_FILENAME} ({len(ordered_snapshots)} total)")
     return ordered_snapshots

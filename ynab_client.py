@@ -170,7 +170,6 @@ def fetch_monthly_income_baseline(target_year, income_payees=INCOME_PAYEES, plan
 def apply_monthly_allocation(allocation_plan, month, plan_id="last-used"):
     changes = [row for row in allocation_plan if row["new_budgeted"] != row["old_budgeted"]]
     if not changes:
-        print("No allocation changes to apply to YNAB.")
         return 0
     token = keyring.get_password("ynab", "api_token")
     if not token:
@@ -182,5 +181,4 @@ def apply_monthly_allocation(allocation_plan, month, plan_id="last-used"):
                 category=ynab.SaveMonthCategory(budgeted=currency_to_milliunits(row["new_budgeted"]))
             )
             categories_api.update_month_category(plan_id, month, row["category_id"], body)
-    print(f"Applied {len(changes)} allocation update(s) to YNAB for {month.isoformat()}.")
     return len(changes)

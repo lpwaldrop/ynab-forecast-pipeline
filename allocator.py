@@ -32,7 +32,6 @@ def can_apply_to_ynab(apply_flag, today=None):
         return False
     today = today or datetime.date.today()
     if today < LIVE_UPDATE_START_DATE:
-        print(f"Dry run: live YNAB updates are blocked before {LIVE_UPDATE_START_DATE.isoformat()}.")
         return False
     return True
 

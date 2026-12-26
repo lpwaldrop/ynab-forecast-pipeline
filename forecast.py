@@ -1,7 +1,8 @@
 import datetime
-import random
-from statistics import median
+import numpy as np
+from statistics import mean, median
 from collections import defaultdict
+from itertools import product
 from allocator import is_monthly_goal
 from storage import (
     DEFAULT_RECENT_WEIGHT,
@@ -30,9 +31,9 @@ def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
 
     # Blend the full-window average with the most recent N months
     # Flip activity sign so spending is positive and refunds reduce total spent
-    long_avg = sum((row["activity"] * -1) for row in category_rows) / len(category_rows)
-    recent_month_rows = category_rows[-RECENT_MONTHS:]
-    recent_avg = sum((row["activity"] * -1) for row in recent_month_rows) / len(recent_month_rows)
+    spends = [row["activity"] * -1 for row in category_rows]
+    long_avg = mean(spends)
+    recent_avg = mean(spends[-RECENT_MONTHS:])
     return round((1 - recent_weight) * long_avg + recent_weight * recent_avg, 2)
 
 
@@ -93,62 +94,40 @@ def compare_3m_projections(rows_by_category, recent_weight, split_by_goal_cadenc
 
 
 def avg_category_misses(results):
-    avg_miss_long = round(sum(abs(row["actual_3m_monthly"] - row["proj_long_monthly"]) for row in results) / len(results), 2)
-    avg_miss_recent = round(sum(abs(row["actual_3m_monthly"] - row["proj_6m_monthly"]) for row in results) / len(results), 2)
-    avg_miss_model = round(sum(abs(row["miss_model"]) for row in results) / len(results), 2)
-    median_miss_model = round(median(abs(row["miss_model"]) for row in results), 2)
+    avg_miss_long = round(mean(abs(row["actual_3m_monthly"] - row["proj_long_monthly"]) for row in results), 2)
+    avg_miss_recent = round(mean(abs(row["actual_3m_monthly"] - row["proj_6m_monthly"]) for row in results), 2)
+    model_misses = [abs(row["miss_model"]) for row in results]
+    avg_miss_model = round(mean(model_misses), 2)
+    median_miss_model = round(median(model_misses), 2)
     return avg_miss_long, avg_miss_recent, avg_miss_model, median_miss_model
-
-
-def percentile(sorted_values, pct):
-    index = int((len(sorted_values) - 1) * pct)
-    return round(sorted_values[index], 2)
 
 
 def simulate_3m_spend(rows_by_category, runs=SIMULATION_RUNS, seed=SIMULATION_SEED):
     # Bootstrap-sample 3 months per category from its 18-month history to estimate total spend risk
-    rng = random.Random(seed)
-    total_runs = [0.0] * runs
-    category_risks = []
+    rng = np.random.default_rng(seed)
+    simulated_totals = np.zeros(runs)
 
-    for (category_group, category_name), category_rows in rows_by_category.items():
+    for category_rows in rows_by_category.values():
         # Clamp net-refund months to $0 so bootstrap draws represent non-negative spend
         monthly_spends = [abs(min(0, row["activity"])) for row in category_rows]
         if sum(monthly_spends) == 0:
             continue
 
-        category_runs = []
-        for i in range(runs):
-            spend_3m = sum(rng.choices(monthly_spends, k=3))
-            category_runs.append(spend_3m)
-            total_runs[i] += spend_3m
+        # Draw a (runs x 3) table of random past months, then sum across each 3-month row
+        sampled_months = rng.choice(monthly_spends, size=(runs, 3))
+        simulated_totals += sampled_months.sum(axis=1)
 
-        category_runs.sort()
-        p10 = percentile(category_runs, 0.10)
-        p50 = percentile(category_runs, 0.50)
-        p90 = percentile(category_runs, 0.90)
-        category_risks.append(
-            {
-                "category_group": category_group,
-                "category_name": category_name,
-                "p10_3m": p10,
-                "p50_3m": p50,
-                "p90_3m": p90,
-                "upside_risk_3m": round(p90 - p50, 2),
-            }
-        )
-
-    category_risks.sort(key=lambda row: row["upside_risk_3m"], reverse=True)
-
-    total_runs.sort()
-    total_summary = {
+    p10, p50, p90 = [
+        round(float(percentile_value), 2)
+        for percentile_value in np.percentile(simulated_totals, [10, 50, 90], method="lower")
+    ]
+    return {
         "runs": runs,
-        "p10": percentile(total_runs, 0.10),
-        "p50": percentile(total_runs, 0.50),
-        "p90": percentile(total_runs, 0.90),
-        "mean": round(sum(total_runs) / runs, 2),
+        "p10": p10,
+        "p50": p50,
+        "p90": p90,
+        "mean": round(float(np.mean(simulated_totals)), 2),
     }
-    return total_summary, category_risks
 
 # Group flat monthly rows by (category_group, category_name); return a plain dict so missing keys raise KeyError
 def group_by_category(history_rows):
@@ -185,23 +164,12 @@ def forecast_next_3_months(rows_by_category, recent_weight, split_by_goal_cadenc
 
     forecasts.sort(key=lambda row: row["projected_next_3m"], reverse=True)
 
-    print(f"\nForecast total spend (next 3m) -> ${total_3m:,.2f} (${total_monthly:,.2f}/mo)")
     return {
         "run_date": run_date,
         "projected_monthly": round(total_monthly, 2),
         "projected_next_3m": round(total_3m, 2),
         "categories": forecasts,
     }
-
-
-def monte_carlo_forecast(rows_by_category):
-    total_summary, _ = simulate_3m_spend(rows_by_category)
-
-    print(
-        f"\nMonte Carlo 3m spend ({total_summary['runs']} runs) -> "
-        f"P10: ${total_summary['p10']:,.2f} | P50: ${total_summary['p50']:,.2f} | P90: ${total_summary['p90']:,.2f}"
-    )
-    return total_summary
 
 
 def get_latest_month_spend(rows_by_category):
@@ -226,7 +194,7 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, split_by_goal_
     ]
     audit_summary = audit_forecast_snapshots(snapshots_for_audit)
     if audit_summary and "windows_evaluated" in audit_summary:
-        tuning = tune_forecast_settings(rows_by_category, audit_summary, current_split=split_by_goal_cadence, current_weight=recent_weight)
+        tuning = tune_forecast_settings(rows_by_category, current_split=split_by_goal_cadence, current_weight=recent_weight)
         if tuning:
             baseline_miss = tuning["baseline"]["avg_total_miss"]
             improvement_pct = tuning["total_miss_improvement"] / baseline_miss if baseline_miss > 0 else 0.0
@@ -239,7 +207,7 @@ def run_forecast_snapshot_step(rows_by_category, prior_snapshots, split_by_goal_
     forecast_summary = forecast_next_3_months(
         rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence, run_date=run_date
     )
-    monte_carlo_summary = monte_carlo_forecast(rows_by_category)
+    monte_carlo_summary = simulate_3m_spend(rows_by_category)
     ordered_snapshots = save_forecast_snapshot(
         forecast_summary, monte_carlo_summary, last_history_month, actual_monthly_spend,
     )
@@ -410,8 +378,8 @@ def score_tuning_combination(rows_by_category, train_windows, split_by_goal_cade
     }
 
 
-def tune_forecast_settings(rows_by_category, audit_summary, current_split, current_weight):
-    """Compare parameter candidates across rolling 3m windows against active config and snapshot audit."""
+def tune_forecast_settings(rows_by_category, current_split, current_weight):
+    """Compare parameter candidates across rolling 3m windows against active config."""
     max_months = max(len(rows) for rows in rows_by_category.values())
     if max_months < 12:
         return None
@@ -422,14 +390,10 @@ def tune_forecast_settings(rows_by_category, audit_summary, current_split, curre
     active_split = bool(current_split)
     active_weight = float(current_weight)
     current_settings = (active_split, active_weight)
-    setting_combinations = []
-    for split_by_cadence in TUNING_CADENCE_OPTIONS:
-        for recent_weight in TUNING_RECENT_WEIGHTS:
-            combination = (bool(split_by_cadence), float(recent_weight))
-            if combination not in setting_combinations:
-                setting_combinations.append(combination)
-    if current_settings not in setting_combinations:
-        setting_combinations.append(current_settings)
+    setting_combinations = list(dict.fromkeys([
+        *product(TUNING_CADENCE_OPTIONS, TUNING_RECENT_WEIGHTS),
+        current_settings,
+    ]))
 
     scored_combinations = []
     baseline = None

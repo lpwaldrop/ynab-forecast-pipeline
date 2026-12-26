@@ -12,9 +12,9 @@ A Python pipeline for forecasting where money is spent and using that forecast t
 | --- | --- | --- |
 | [storage.py](storage.py) | SQLite connection, schema init, and CRUD for `forecast_snapshots`, `model_settings`, and `spending_goals` | stdlib only |
 | [allocator.py](allocator.py) | Goal cadence helpers, live-update date guard, dynamic spending-goal updates, 3-pass rolling 3-month allocation logic, and read-only purchase affordability checks | `ynab_client` |
-| [ynab_client.py](ynab_client.py) | Date/currency helpers, YNAB plan fetch, prior-year income baseline fetch, and month category PATCH writes | stdlib, `keyring`, `ynab` |
-| [forecast.py](forecast.py) | Category projections, Monte Carlo bootstrap simulation, snapshot auditing, backfill replay, and closed-loop tuning | `storage`, `allocator`, `ynab_client` |
-| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_args()`, `main()`) wiring the pipeline together | all four modules |
+| [ynab_client.py](ynab_client.py) | Date/currency helpers, YNAB plan fetch, prior-year income baseline fetch, and month category PATCH writes | stdlib, `keyring`, `ynab`, `python-dateutil` |
+| [forecast.py](forecast.py) | Category projections, Monte Carlo bootstrap simulation, snapshot auditing, backfill replay, and closed-loop tuning | `storage`, `allocator`, `ynab_client`, `numpy` |
+| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_arguments()`, `main()`) wiring the pipeline together | all four modules |
 | [test_ynab_budget_history.py](test_ynab_budget_history.py) | Unit and synthetic end-to-end tests | all modules |
 
 ---
@@ -62,6 +62,7 @@ python -m pytest --verbose                                 # Run all unit tests
 | `MONTHLY_GOAL_CADENCE` / `ANNUAL_GOAL_CADENCE` | `allocator.py` | `1` / `13` | YNAB cadence codes (`1/1` = monthly, `1/6` = semi-annual, `13/1` = annual) |
 | `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
 | `OUTPUT_FOLDER` / `DB_FILENAME` | `storage.py` | `outputs/` / `ynab_forecast.db` | SQLite database location |
+| `DEFAULT_SPLIT_BY_GOAL_CADENCE` / `DEFAULT_RECENT_WEIGHT` | `storage.py` | `True` / `0.0` | Initial model settings seeded when `model_settings` is empty (and on backfill) |
 
 ---
 
@@ -86,21 +87,36 @@ python -m pytest --verbose                                 # Run all unit tests
 
 ## Pipeline Overview
 
-Running `python ynab_budget_history.py` executes these steps in order (stopping early if `history_rows` is empty). With `--backfill-snapshots YYYY-MM`, `backfill_forecast_snapshots()` replays step 5 month by month before running steps 6–7 (steps 8–9 are skipped during backfill).
+```mermaid
+flowchart TD
+    S1["1. Parse CLI arguments"] --> S2["2. Fetch YNAB plan & cutoff"]
+    S2 --> Branch{"CLI Mode"}
+    Branch -->|"--check-purchase"| S8A["Forecast + affordability check"]
+    Branch -->|"--backfill-snapshots"| S6["Replay monthly snapshots"]
+    Branch -->|"Default / --apply"| S3["Group history & load DB state"]
+    S3 --> S4["Snapshot step: audit, tune, forecast, save"]
+    S4 --> S5["Print forecast & snapshot summary"]
+    S5 --> S7["Income, goals, allocation & --apply"]
+    S6 --> S8B["Final audit & summary"]
+    S7 --> S8B
+    S8B --> S8C["Final tuning & summary"]
+```
+
+Running `python ynab_budget_history.py` executes these steps in order (stopping early if `history_rows` is empty). With `--backfill-snapshots YYYY-MM`, `backfill_forecast_snapshots()` replays step 5 month by month before running steps 6–7 (steps 8–9 are skipped during backfill). All calculation, storage, and API functions are print-free; output is printed only from `main()` and dedicated `print_*` helpers.
 
 | # | Module & Function(s) | What It Does |
 | --- | --- | --- |
 | 1 | `ynab_client`: `fetch_budget_data()` | Reads token from `keyring`, fetches the full plan in one call, and returns `(history_rows, current_month_context)` (including `goal_cadence_frequency`, `goal_target_month`, and `goal_target`). |
 | 2 | `forecast`: `group_by_category()` | Groups flat monthly rows into a dict keyed by `(category_group, category_name)`. |
 | 3 | `forecast`: `forecast_next_3_months()` | Applies `project_monthly_spend()` (using `is_monthly_goal()` to distinguish `1/1` from `1/6`) to all 18 months for active categories, multiplies by 3 for `projected_next_3m`, and returns totals plus per-category `categories` rows. |
-| 4 | `forecast`: `monte_carlo_forecast()` | Runs `simulate_3m_spend()` (`10,000` bootstrap draws of 3 monthly spends per category) and computes `P10` / `P50` / `P90` totals. |
+| 4 | `forecast`: `simulate_3m_spend()` | Runs `10,000` bootstrap draws of 3 monthly spends per category and computes `P10` / `P50` / `P90` totals. |
 | 5 | `forecast` / `storage`: `run_forecast_snapshot_step()` / `save_forecast_snapshot()` | Totals the latest closed month's spend (`get_latest_month_spend()`), audits prior snapshots, switches model settings if tuning beats baseline `avg_total_miss` by >= 5%, runs steps 3–4, and upserts one row keyed by `last_history_month` in SQLite. |
-| 6 | `forecast`: `audit_forecast_snapshots()` | Immediately scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, bias, win rate) and scores matured 3-month windows against `projected_next_3m` and `[P10, P90]`. |
-| 7 | `forecast`: `tune_forecast_settings()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (>= 12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). |
+| 6 | `forecast`: `audit_forecast_snapshots()` / `print_audit_summary()` | Scores each newly closed month against up to 3 prior snapshots covering it (`Model` vs. `P50 / 3.0`, `Actual - forecast`, win rate) and scores matured rolling 3m windows against `projected_next_3m` and `[P10, P90]`. Printed once from `main()`. |
+| 7 | `forecast`: `tune_forecast_settings()` / `print_tuning_summary()` | Scores all `(split_by_goal_cadence, recent_weight)` combinations over rolling 3m windows (>= 12m history) using `compare_3m_projections()` and `avg_category_misses()`, ranked by `avg_total_miss`. `run_forecast_snapshot_step()` switches settings when relative improvement reaches `MIN_TUNING_IMPROVEMENT_PCT` (`5%`). Printed once from `main()`. |
 | 8 | `ynab_client` / `allocator`: `fetch_monthly_income_baseline()` / `monthly_goal_target()` / `update_spending_goal()` / `cap_forecasts_with_goals()` | Compares prior-year monthly income against projected spend, seeds missing `SPENDING_GOAL_CATEGORIES` from YNAB's live `goal_target` (normalized to monthly), updates goals not yet updated for the latest closed month, and passes a goal-capped copy of forecasts downstream without mutating forecasts or snapshots. |
 | 9 | `allocator` / `ynab_client`: `plan_monthly_allocation()` / `print_allocation_preview()` / `apply_monthly_allocation()` | Computes a 3-pass rolling 3-month allocation from goal-capped forecasts, prints the dry-run preview, and PATCHes YNAB only when `--apply` is passed on/after `LIVE_UPDATE_START_DATE`. |
 
-> **Why `total_summary["p90"] < sum(category p90_3m)`:** `simulate_3m_spend()` sums categories by matching run index `i` before sorting totals. In any simulated quarter, some categories spike while others stay quiet.
+> **Why simulated total `P90` is lower than summing each category's `P90`:** `simulate_3m_spend()` sums categories by matching run index across all `10,000` simulated 3-month rows before computing grand-total percentiles. In any simulated 3-month window, some categories spike while others stay quiet.
 
 ### Income Baseline & Spending-Goal Rules
 
@@ -187,21 +203,10 @@ All persistent state lives in a single built-in `sqlite3` database (`outputs/yna
 From `test_synthetic_budget_pipeline_end_to_end` in [test_ynab_budget_history.py](test_ynab_budget_history.py):
 
 ```text
-Backtest avg miss/category -> Long Avg: $59.11 | 6m Avg: $63.77 | Model: $60.06 (Median: $17.57)
-
 Forecast total spend (next 3m) -> $9,408.18 ($3,136.06/mo)
+Monte Carlo 3m spend (10000 runs) -> P10: $8,342.73 | P50: $9,129.57 | P90: $10,403.96
 
-Walk-forward 2026-02 to 2026-04 ( 9m train) -> Long: $54.08 | 6m: $32.79 | Model: $57.07 (Median: $42.48)
-
-Walk-forward 2026-05 to 2026-07 (12m train) -> Long: $85.66 | 6m: $93.74 | Model: $80.44 (Median: $36.95)
-
-Walk-forward 2026-08 to 2026-10 (15m train) -> Long: $59.11 | 6m: $63.77 | Model: $60.06 (Median: $17.57)
-
-Walk-forward overall avg                    -> Long: $66.28 | 6m: $63.43 | Model: $65.86
-
-Monte Carlo 3m spend (10000 runs) -> P10: $8,343.79 | P50: $9,154.72 | P90: $10,392.75
-
-Forecast tuning (pending next closed snapshot):
+Forecast tuning:
   Current     (split=True , weight=0.0) -> Total miss: $160.20/mo | Actual - forecast: $+108.92/mo | Avg miss/category: $65.86
   Lowest miss (split=False, weight=0.0) -> Total miss: $135.44/mo | Actual - forecast: $+134.83/mo | Avg miss/category: $66.28 | Improvement: $+24.76/mo
 ```
@@ -219,7 +224,7 @@ Forecast tuning (pending next closed snapshot):
 - **Data cleaning beat model complexity:** Filtering hidden/retired categories, outliers, income (`Internal Master Category`), and `Credit Card Payments` cut mean backtest error by **64%**.
 - **Simple cadence-hybrid model won:** For budgets heavy in annual/irregular goals, long-term `15m Avg` reduced mean error by **22%** vs. `6m Avg` and outperformed `70/30` blends and same-3m-last-year. Pairing full history for annual/irregular categories with the 6-month average for monthly goals (`1/1`) outperformed pure `6m Avg` across every walk-forward season.
 - **Two complementary signals:** Use the 18-month average for setting baseline goal targets, and watch the 6-month average in tooltips to spot steady upward drift.
-- **2025-10 to 2026-11 backfill insight (14 snapshots, 11 matured quarters):** `P10–P90` hit `45%` (`5/11`) during 2026's spending shift. After adding the 5% tuning improvement gate and `10,000` Monte Carlo runs, closed-loop tuning settled on `(split=False, weight=0.5)` going into 2027, cutting 3-month error by **14.2%** vs. Monte Carlo `P50` (winning `9/11` quarters).
+- **2025-10 to 2026-11 backfill insight (14 snapshots, 11 rolling 3m windows):** `P10–P90` hit `45%` (`5/11`) during 2026's spending shift. After adding the 5% tuning improvement gate and `10,000` Monte Carlo runs, closed-loop tuning settled on `(split=False, weight=0.5)` going into 2027, cutting 3-month error by **14.2%** vs. Monte Carlo `P50` (winning `9/11` rolling 3m windows).
 
 ---
 
@@ -256,8 +261,9 @@ Automate the start-of-year target reset (independent of monthly rolling assignme
 - [x] **Monthly snapshot archive, auditing, and closed-loop auto-tuning:** One row per closed `last_history_month`, immediate + 3-month grading, and automatic `(split_by_goal_cadence, recent_weight)` tuning with a 5% improvement gate.
 - [ ] **Dynamic predictions for irregular annual/semi-annual goals:** Replace static manual review as more years of spending history accumulate.
 - [ ] **Historical Monte Carlo check:** Evaluate `simulate_3m_spend()` (`P10` / `P50` / `P90`) inside rolling walk-forward windows so calibration doesn't wait 3 months per snapshot.
-- [ ] **Recency decay:** Pass recency `weights=...` into `rng.choices(monthly_spends, weights=..., k=3)` inside `simulate_3m_spend()` so older spending regimes fade smoothly.
-- [ ] **Minor cleanup (later):** Format `audit_forecast_snapshots()` currency with `,.2f` and `"Actual - forecast"` wording (matching `tune_forecast_settings()`); optionally fold `pytest.ini` into `pyproject.toml`.
+- [ ] **Recency decay:** Pass recency probabilities `p=weights` into `rng.choice(monthly_spends, size=(runs, 3), p=...)` inside `simulate_3m_spend()` so older spending regimes fade smoothly.
+- [x] **Print cleanup & library simplification:** Isolated all `print()` calls in `main()` and `print_*` helpers, formatted audit currency with `,.2f`, replaced `"Bias"`/`"quarters"` with `"Actual - forecast"`/`"rolling 3m windows"`, adopted `python-dateutil`, `numpy`, `collections.defaultdict`, `statistics.mean`, and `itertools.product`.
+- [ ] **Minor cleanup (later):** Optionally fold `pytest.ini` into `pyproject.toml`.
 
 ---
 
