@@ -254,9 +254,9 @@ Use the per-category 3-month projection to fund a rolling 3-month balance target
 
 - [x] Split `ynab_budget_history.py` into plain-function modules (`storage.py`, `allocator.py`, `ynab_client.py`, `forecast.py`, thin CLI `ynab_budget_history.py`) with zero behavior change.
 
-### Deferred: Annual Target Reset (`--reset-targets`)
+### Deferred: Annual Target Reset (`--reset-targets`) *(Target: Nov–Dec 2027)*
 
-Automate the start-of-year target reset (independent of monthly rolling assignments; annual Dec 1 targets support year-end sweeps):
+Automate the start-of-year target reset ahead of the January 2028 cycle (independent of monthly rolling assignments; annual Dec 1 targets support year-end sweeps):
 
 - [ ] Build a read-only cadence audit for the completed calendar year showing current cadence, `goal_target_month`, active months (out of 12), min/avg/max monthly spend, peak ratio (`max / avg`), and old vs. proposed target (flagging `$0`-spend and loan-paired `DEBT` categories).
 - [ ] Add an opt-in `--reset-targets` YNAB apply step using `CategoriesApi.update_category()` (`PATCH /v1/plans/{plan_id}/categories/{category_id}`) with a dry-run preview by default.
@@ -265,12 +265,12 @@ Automate the start-of-year target reset (independent of monthly rolling assignme
 ### Forecast Accuracy & Optional Extensions
 
 - [x] **Monthly snapshot archive, auditing, and closed-loop auto-tuning:** One row per closed `last_history_month`, immediate + 3-month grading, and automatic `(split_by_goal_cadence, recent_weight)` tuning with a 5% improvement gate.
-- [ ] **Dynamic predictions for irregular annual/semi-annual goals:** Replace static manual review as more years of spending history accumulate.
-- [ ] **Historical Monte Carlo check:** Evaluate `simulate_3m_spend()` (`P10` / `P50` / `P90`) inside rolling walk-forward windows so calibration doesn't wait 3 months per snapshot.
+- [ ] **Dynamic predictions for irregular annual/semi-annual goals** *(Target: late 2027 / 2028)*: Replace static manual review once 24–36+ months of clean spending history accumulate.
+- [ ] **Historical Monte Carlo check** *(Target: Jul–Oct 2027)*: Evaluate `simulate_3m_spend()` (`P10` / `P50` / `P90`) inside rolling walk-forward windows so calibration doesn't wait 3 months per snapshot (aligns with reviewing the fixed `6.0m` half-life once 4–7 rolling 3m windows mature in 2027).
 - [x] **Recency decay:** Pass exponential recency probabilities `p=weights` (`SIMULATION_HALF_LIFE_MONTHS = 6.0`, independent per-category draws; fixed hypothesis monitored on 2027's closed months, not auto-tuned) into `rng.choice(monthly_spends, size=(runs, 3), p=...)` inside `simulate_3m_spend()` so older spending regimes fade smoothly.
-- [ ] **Stressed 3-month reserve check:** Use a stressed spend check (e.g., `1.25x projected_next_3m`, scaled for desired months of coverage) to decide how much to keep in *Ready to Assign* or a separate emergency fund category (note: `Savings Goals` is currently in `EXCLUDED_GROUPS`, so a category placed there won't be counted in spending forecasts or allocations).
+- [ ] **Stressed 3-month reserve check** *(Target: Jan–Feb 2027)*: Use a stressed spend check (e.g., `1.25x projected_next_3m`, scaled for desired months of coverage) to decide how much to keep in *Ready to Assign* or a separate emergency fund category ahead of scheduled spring annual/semi-annual bills (note: `Savings Goals` is currently in `EXCLUDED_GROUPS`, so a category placed there won't be counted in spending forecasts or allocations).
 - [x] **Print cleanup & library simplification:** Isolated all `print()` calls in `main()` and `print_*` helpers, formatted audit currency with `,.2f`, replaced `"Bias"`/`"quarters"` with `"Actual - forecast"`/`"rolling 3m windows"`, adopted `python-dateutil`, `numpy`, `collections.defaultdict`, `statistics.mean`, and `itertools.product`.
-- [ ] **Minor cleanup (later):** Optionally fold `pytest.ini` into `pyproject.toml`.
+- [ ] **Minor cleanup** *(Target: anytime)*: Optionally fold `pytest.ini` into `pyproject.toml`.
 
 ---
 
