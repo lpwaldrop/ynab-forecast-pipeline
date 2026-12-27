@@ -1,8 +1,9 @@
 import html
 import json
 import textwrap
+import threading
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from allocator import check_affordability
 
@@ -44,6 +45,7 @@ def build_hub_html(current_categories, income_gap):
             <select id="category-select" required>{options_html}</select>
             <input id="amount-input" type="number" step="0.01" min="0.01" placeholder="Amount" required>
             <button type="submit">Check</button>
+            <button type="button" id="stop-button">Stop Hub</button>
           </form>
           <pre id="result"></pre>
           <script>
@@ -75,6 +77,13 @@ def build_hub_html(current_categories, income_gap):
                   : `Suggested savings goal: $${{data.target_amount.toFixed(2)}} (no target date until income exceeds projected spend)`);
               }}
               resultBox.textContent = lines.join("\\n");
+            }});
+            document.getElementById("stop-button").addEventListener("click", async () => {{
+              await fetch("/shutdown", {{ method: "POST" }});
+              resultBox.textContent = "Hub stopped. You can close this tab.";
+              for (const button of document.querySelectorAll("button")) {{
+                button.disabled = true;
+              }}
             }});
           </script>
         </body>
@@ -140,16 +149,25 @@ def make_hub_handler(current_categories, limit_by_key, income_gap):
 
             self._send_json(404, {"error": "Not found"})
 
+        def do_POST(self):
+            if urlparse(self.path).path == "/shutdown":
+                self._send_json(200, {"status": "stopping"})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            self._send_json(404, {"error": "Not found"})
+
     return HubHandler
 
 def run_hub(current_categories, limit_by_key, income_gap):
     handler = make_hub_handler(current_categories, limit_by_key, income_gap)
     url = f"http://{DEFAULT_HUB_HOST}:{DEFAULT_HUB_PORT}"
-    server = HTTPServer((DEFAULT_HUB_HOST, DEFAULT_HUB_PORT), handler)
-    print(f"\nHub running at {url} (Press Ctrl+C to stop)")
+    server = ThreadingHTTPServer((DEFAULT_HUB_HOST, DEFAULT_HUB_PORT), handler)
+    server.daemon_threads = True
+    print(f"\nHub running at {url} (Use Stop Hub button or Ctrl+C)")
     webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nHub stopped.")
+        pass
     server.server_close()
+    print("\nHub stopped.")

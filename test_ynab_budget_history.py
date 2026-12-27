@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import urllib.error
 import urllib.request
-from http.server import HTTPServer
+from http.server import ThreadingHTTPServer
 from statistics import mean
 from types import SimpleNamespace
 import pytest
@@ -893,7 +893,8 @@ def test_hub_routes():
         ("Other Group", "Category B"): 500.0,
     }
     handler = make_hub_handler(current_categories, limit_by_key, income_gap=1000.0)
-    server = HTTPServer(("127.0.0.1", 0), handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -925,6 +926,16 @@ def test_hub_routes():
             assert exc_info.value.code == expected_status
             error_data = json.loads(exc_info.value.read().decode("utf-8"))
             assert "error" in error_data
+
+        shutdown_request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/shutdown", method="POST"
+        )
+        with urllib.request.urlopen(shutdown_request) as response:
+            assert response.status == 200
+            assert json.loads(response.read().decode("utf-8")) == {"status": "stopping"}
+
+        thread.join(timeout=2)
+        assert not thread.is_alive()
     finally:
         server.shutdown()
         server.server_close()
