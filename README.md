@@ -64,7 +64,7 @@ python -m pytest --verbose                                 # Run all unit tests
 | `SIMULATION_RUNS` / `SIMULATION_SEED` / `SIMULATION_HALF_LIFE_MONTHS` | `forecast.py` | `10000` / `42` / `6.0` | Reproducible bootstrap Monte Carlo simulation settings (fixed `6.0m` exponential decay half-life; not auto-tuned) |
 | `LIVE_UPDATE_START_DATE` | `allocator.py` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
 | `MONTHLY_GOAL_CADENCE` / `ANNUAL_GOAL_CADENCE` | `allocator.py` | `1` / `13` | YNAB cadence codes (`1/1` = monthly, `1/6` = semi-annual, `13/1` = annual) |
-| `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
+| `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping", "Eating Out", "Groceries"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
 | `HUB_CATEGORY_GROUPS` | `hub.py` | `["Frequent"]` | Category groups shown in the `--hub` dropdown and accepted by `/check` |
 | `OUTPUT_FOLDER` / `DB_FILENAME` | `storage.py` | `outputs/` / `ynab_forecast.db` | SQLite database location |
 | `DEFAULT_SPLIT_BY_GOAL_CADENCE` / `DEFAULT_RECENT_WEIGHT` | `storage.py` | `True` / `0.0` | Initial model settings seeded when `model_settings` is empty (and on backfill) |
