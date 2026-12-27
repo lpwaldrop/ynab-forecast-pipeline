@@ -14,7 +14,8 @@ A Python pipeline for forecasting where money is spent and using that forecast t
 | [allocator.py](allocator.py) | Goal cadence helpers, live-update date guard, dynamic spending-goal updates, 3-pass rolling 3-month allocation logic, and read-only purchase affordability checks | `ynab_client` |
 | [ynab_client.py](ynab_client.py) | Date/currency helpers, YNAB plan fetch, prior-year income baseline fetch, and month category PATCH writes | stdlib, `keyring`, `ynab`, `python-dateutil` |
 | [forecast.py](forecast.py) | Category projections, Monte Carlo bootstrap simulation, snapshot auditing, backfill replay, and closed-loop tuning | `storage`, `allocator`, `ynab_client`, `numpy` |
-| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_arguments()`, `main()`) wiring the pipeline together | all four modules |
+| [hub.py](hub.py) | Stdlib-only local web server (`127.0.0.1`) serving the read-only purchase affordability form (`--hub`) | `allocator`, stdlib |
+| [ynab_budget_history.py](ynab_budget_history.py) | Thin CLI entry point (`parse_arguments()`, `build_affordability_context()`, `main()`) wiring the pipeline together | all modules |
 | [test_ynab_budget_history.py](test_ynab_budget_history.py) | Unit and synthetic end-to-end tests | all modules |
 
 ---
@@ -40,10 +41,11 @@ python ynab_budget_history.py                              # Run full pipeline (
 python ynab_budget_history.py --apply                      # Apply allocation updates (blocked before 2027-01-01)
 python ynab_budget_history.py --backfill-snapshots 2025-10 # Rebuild snapshots from YYYY-MM
 python ynab_budget_history.py --check-purchase Shopping 600 # Read-only affordability check
+python ynab_budget_history.py --hub                        # Local browser UI at http://127.0.0.1:4400
 python -m pytest --verbose                                 # Run all unit tests
 ```
 
-`--apply`, `--backfill-snapshots`, and `--check-purchase` are mutually exclusive (pass at most one per run).
+`--apply`, `--backfill-snapshots`, `--check-purchase`, and `--hub` are mutually exclusive (pass at most one per run).
 
 ---
 
@@ -63,6 +65,7 @@ python -m pytest --verbose                                 # Run all unit tests
 | `LIVE_UPDATE_START_DATE` | `allocator.py` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
 | `MONTHLY_GOAL_CADENCE` / `ANNUAL_GOAL_CADENCE` | `allocator.py` | `1` / `13` | YNAB cadence codes (`1/1` = monthly, `1/6` = semi-annual, `13/1` = annual) |
 | `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
+| `HUB_CATEGORY_GROUPS` | `hub.py` | `["Frequent"]` | Category groups shown in the `--hub` dropdown and accepted by `/check` |
 | `OUTPUT_FOLDER` / `DB_FILENAME` | `storage.py` | `outputs/` / `ynab_forecast.db` | SQLite database location |
 | `DEFAULT_SPLIT_BY_GOAL_CADENCE` / `DEFAULT_RECENT_WEIGHT` | `storage.py` | `True` / `0.0` | Initial model settings seeded when `model_settings` is empty (and on backfill) |
 
@@ -94,6 +97,7 @@ flowchart TD
     S1["1. Parse CLI<br/>args"] --> S2["2. Fetch YNAB<br/>plan data"]
     S2 --> Branch{"CLI Mode"}
     Branch -->|"check-purchase"| S8A["Forecast +<br/>affordability<br/>check"]
+    Branch -->|"hub"| S8H["Forecast +<br/>local web hub"]
     Branch -->|"backfill"| S6["Replay monthly<br/>snapshots"]
     Branch -->|"run / --apply"| S3["Group history<br/>& load DB"]
     S3 --> S4["Snapshot step:<br/>audit, tune,<br/>save"]

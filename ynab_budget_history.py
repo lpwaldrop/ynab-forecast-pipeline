@@ -23,6 +23,7 @@ from forecast import (
     run_forecast_snapshot_step,
     tune_forecast_settings,
 )
+from hub import run_hub
 from storage import (
     DB_FILENAME,
     load_forecast_snapshots,
@@ -56,7 +57,27 @@ def parse_arguments(argv=None):
     mode_group.add_argument(
         "--check-purchase", nargs=2, metavar=("CATEGORY", "AMOUNT"),
     )
+    mode_group.add_argument(
+        "--hub", action="store_true",
+    )
     return parser.parse_args(argv)
+
+
+def build_affordability_context(rows_by_category, current_month_context, split_by_goal_cadence, recent_weight):
+    forecast_summary = forecast_next_3_months(
+        rows_by_category,
+        recent_weight=recent_weight,
+        split_by_goal_cadence=split_by_goal_cadence,
+    )
+    target_year = datetime.date.today().year - 1
+    baseline_income = fetch_monthly_income_baseline(target_year)
+    income_gap = round(baseline_income - forecast_summary["projected_monthly"], 2)
+    goals_by_key = {(goal["category_group"], goal["category_name"]): goal for goal in load_spending_goals()}
+    active_goals_by_key = {key: goal for key, goal in goals_by_key.items() if key[1] in SPENDING_GOAL_CATEGORIES}
+    capped_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
+    limit_by_key = {(row["category_group"], row["category_name"]): row["projected_next_3m"] for row in capped_forecasts}
+    current_categories = current_month_context["categories"] if current_month_context else []
+    return current_categories, limit_by_key, income_gap
 
 
 def main():
@@ -84,15 +105,9 @@ def main():
         if arguments.check_purchase:
             category_name, amount_str = arguments.check_purchase
             amount = float(amount_str)
-            forecast_summary = forecast_next_3_months(rows_by_category, recent_weight=recent_weight, split_by_goal_cadence=split_by_goal_cadence)
-            target_year = datetime.date.today().year - 1
-            baseline_income = fetch_monthly_income_baseline(target_year)
-            income_gap = round(baseline_income - forecast_summary["projected_monthly"], 2)
-            goals_by_key = {(g["category_group"], g["category_name"]): g for g in load_spending_goals()}
-            active_goals_by_key = {k: v for k, v in goals_by_key.items() if k[1] in SPENDING_GOAL_CATEGORIES}
-            capped_forecasts = cap_forecasts_with_goals(forecast_summary["categories"], active_goals_by_key)
-            limit_by_key = {(r["category_group"], r["category_name"]): r["projected_next_3m"] for r in capped_forecasts}
-            current_categories = current_month_context["categories"] if current_month_context else []
+            current_categories, limit_by_key, income_gap = build_affordability_context(
+                rows_by_category, current_month_context, split_by_goal_cadence, recent_weight
+            )
             match = next((cat for cat in current_categories if cat["category_name"].lower() == category_name.lower()), None)
             if match is None:
                 print(f"Category not found: {category_name}")
@@ -100,6 +115,13 @@ def main():
             limit_3m = limit_by_key.get((match["category_group"], match["category_name"]), 0.0)
             result = check_affordability(match, limit_3m, amount, income_gap)
             print_affordability_result(result)
+            return
+
+        if arguments.hub:
+            current_categories, limit_by_key, income_gap = build_affordability_context(
+                rows_by_category, current_month_context, split_by_goal_cadence, recent_weight
+            )
+            run_hub(current_categories, limit_by_key, income_gap)
             return
 
         existing_snapshots = load_forecast_snapshots()

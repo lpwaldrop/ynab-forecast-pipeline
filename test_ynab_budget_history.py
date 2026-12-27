@@ -1,11 +1,17 @@
 import datetime
+import json
 import random
 import sqlite3
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from statistics import mean
 from types import SimpleNamespace
 import pytest
 import forecast
 import storage
+import ynab_budget_history
 import ynab_client
 from allocator import (
     can_apply_to_ynab,
@@ -38,7 +44,8 @@ from storage import (
     save_model_settings,
     save_spending_goals,
 )
-from ynab_budget_history import parse_arguments
+from hub import make_hub_handler
+from ynab_budget_history import build_affordability_context, parse_arguments
 from ynab_client import (
     MONTHS_TO_FETCH,
     apply_monthly_allocation,
@@ -487,9 +494,11 @@ def test_parse_arguments_backfill_validation():
     assert default_args.backfill_snapshots is None
     assert default_args.apply is False
     assert default_args.check_purchase is None
+    assert default_args.hub is False
     assert parse_arguments(["--apply"]).apply is True
     assert parse_arguments(["--check-purchase", "Eating Out", "600"]).check_purchase == ["Eating Out", "600"]
     assert parse_arguments(["--backfill-snapshots", "2025-10"]).backfill_snapshots == datetime.date(2025, 10, 1)
+    assert parse_arguments(["--hub"]).hub is True
 
     with pytest.raises(SystemExit):
         parse_arguments(["--backfill-snapshots", "2025-13"])
@@ -498,6 +507,9 @@ def test_parse_arguments_backfill_validation():
         ["--backfill-snapshots", "2025-10", "--check-purchase", "Eating Out", "600"],
         ["--backfill-snapshots", "2025-10", "--apply"],
         ["--check-purchase", "Eating Out", "600", "--apply"],
+        ["--hub", "--backfill-snapshots", "2025-10"],
+        ["--hub", "--apply"],
+        ["--hub", "--check-purchase", "Eating Out", "600"],
     ):
         with pytest.raises(SystemExit):
             parse_arguments(conflicting_args)
@@ -833,3 +845,98 @@ def test_forecast_next_3_months_is_silent(capsys):
     assert summary["projected_monthly"] == 100.0
     assert summary["projected_next_3m"] == 300.0
     assert capsys.readouterr().out == ""
+
+
+def test_build_affordability_context(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "OUTPUT_FOLDER", tmp_path)
+    monkeypatch.setattr(ynab_budget_history, "SPENDING_GOAL_CATEGORIES", ["Category A"])
+    monkeypatch.setattr(ynab_budget_history, "fetch_monthly_income_baseline", lambda year: 1000.0)
+    save_spending_goals([
+        {
+            "category_group": "Frequent",
+            "category_name": "Category A",
+            "current_goal": 150.0,
+            "updated_for_month": "2026-12",
+        }
+    ])
+
+    rows_by_category = {
+        ("Frequent", "Category A"): make_rows([-200.0] * 6),
+        ("Frequent", "Category B"): make_rows([-100.0] * 6),
+    }
+    current_month_context = {
+        "categories": [
+            {"category_group": "Frequent", "category_name": "Category A", "balance": 600.0},
+            {"category_group": "Frequent", "category_name": "Category B", "balance": 300.0},
+        ]
+    }
+
+    current_categories, limit_by_key, income_gap = build_affordability_context(
+        rows_by_category, current_month_context, split_by_goal_cadence=True, recent_weight=0.0
+    )
+
+    assert current_categories == current_month_context["categories"]
+    assert limit_by_key == {
+        ("Frequent", "Category A"): 450.0,  # capped at 3 * $150.00 spending goal
+        ("Frequent", "Category B"): 300.0,  # uncapped 3 * $100.00
+    }
+    assert income_gap == 700.0  # $1,000.00 income - $300.00 projected monthly spend
+
+
+def test_hub_routes():
+    current_categories = [
+        {"category_group": "Frequent", "category_name": "Category A", "balance": 1800.0},
+        {"category_group": "Other Group", "category_name": "Category B", "balance": 500.0},
+    ]
+    limit_by_key = {
+        ("Frequent", "Category A"): 1800.0,
+        ("Other Group", "Category B"): 500.0,
+    }
+    handler = make_hub_handler(current_categories, limit_by_key, income_gap=1000.0)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as response:
+            assert response.status == 200
+            assert "text/html" in response.headers["Content-Type"]
+            body = response.read().decode("utf-8")
+            assert "Frequent / Category A" in body
+            assert "Other Group / Category B" not in body
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/check?group=Frequent&category=Category+A&amount=500"
+        ) as response:
+            assert response.status == 200
+            data = json.loads(response.read().decode("utf-8"))
+            assert data["can_afford"] is True
+            assert data["category_remaining_after"] == 1300.0
+
+        for path, expected_status in (
+            ("/check?group=Frequent&category=Missing&amount=500", 404),
+            ("/check?group=Other+Group&category=Category+B&amount=100", 404),
+            ("/check?group=Frequent&category=Category+A&amount=abc", 400),
+            ("/check?group=Frequent&category=Category+A&amount=-10", 400),
+            ("/unknown", 404),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{path}")
+            assert exc_info.value.code == expected_status
+            error_data = json.loads(exc_info.value.read().decode("utf-8"))
+            assert "error" in error_data
+
+        shutdown_request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/shutdown", method="POST"
+        )
+        with urllib.request.urlopen(shutdown_request) as response:
+            assert response.status == 200
+            assert json.loads(response.read().decode("utf-8")) == {"status": "stopping"}
+
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
