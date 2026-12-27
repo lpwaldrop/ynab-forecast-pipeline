@@ -886,8 +886,12 @@ def test_build_affordability_context(tmp_path, monkeypatch):
 def test_hub_routes():
     current_categories = [
         {"category_group": "Frequent", "category_name": "Category A", "balance": 1800.0},
+        {"category_group": "Other Group", "category_name": "Category B", "balance": 500.0},
     ]
-    limit_by_key = {("Frequent", "Category A"): 1800.0}
+    limit_by_key = {
+        ("Frequent", "Category A"): 1800.0,
+        ("Other Group", "Category B"): 500.0,
+    }
     handler = make_hub_handler(current_categories, limit_by_key, income_gap=1000.0)
     server = HTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
@@ -899,6 +903,7 @@ def test_hub_routes():
             assert "text/html" in response.headers["Content-Type"]
             body = response.read().decode("utf-8")
             assert "Frequent / Category A" in body
+            assert "Other Group / Category B" not in body
 
         with urllib.request.urlopen(
             f"http://127.0.0.1:{port}/check?group=Frequent&category=Category+A&amount=500"
@@ -910,6 +915,7 @@ def test_hub_routes():
 
         for path, expected_status in (
             ("/check?group=Frequent&category=Missing&amount=500", 404),
+            ("/check?group=Other+Group&category=Category+B&amount=100", 404),
             ("/check?group=Frequent&category=Category+A&amount=abc", 400),
             ("/check?group=Frequent&category=Category+A&amount=-10", 400),
             ("/unknown", 404),

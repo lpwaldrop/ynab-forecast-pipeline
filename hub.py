@@ -8,6 +8,7 @@ from allocator import check_affordability
 
 DEFAULT_HUB_HOST = "127.0.0.1"
 DEFAULT_HUB_PORT = 4400
+HUB_CATEGORY_GROUPS = ["Frequent"]
 
 def build_hub_html(current_categories, income_gap):
     option_lines = []
@@ -81,11 +82,16 @@ def build_hub_html(current_categories, income_gap):
     """)
 
 def make_hub_handler(current_categories, limit_by_key, income_gap):
+    hub_categories = [
+        category
+        for category in current_categories
+        if category["category_group"] in HUB_CATEGORY_GROUPS
+    ]
     categories_by_key = {
         (category["category_group"], category["category_name"]): category
-        for category in current_categories
+        for category in hub_categories
     }
-    page_bytes = build_hub_html(current_categories, income_gap).encode("utf-8")
+    page_bytes = build_hub_html(hub_categories, income_gap).encode("utf-8")
 
     class HubHandler(BaseHTTPRequestHandler):
         def _send_json(self, status_code, payload):
