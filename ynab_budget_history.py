@@ -42,7 +42,7 @@ from ynab_client import (
 )
 
 # Opt-in categories for dynamic spending-goal tracking
-SPENDING_GOAL_CATEGORIES = ["Shopping"]
+SPENDING_GOAL_CATEGORIES = ["Shopping", "Eating Out", "Groceries"]
 
 
 def parse_arguments(argv=None):
