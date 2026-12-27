@@ -21,6 +21,7 @@ TUNING_CADENCE_OPTIONS = (False, True)
 MIN_TUNING_IMPROVEMENT_PCT = 0.05
 SIMULATION_RUNS = 10000
 SIMULATION_SEED = 42
+SIMULATION_HALF_LIFE_MONTHS = 6.0
 
 
 def project_monthly_spend(category_rows, recent_weight, split_by_goal_cadence):
@@ -113,8 +114,13 @@ def simulate_3m_spend(rows_by_category, runs=SIMULATION_RUNS, seed=SIMULATION_SE
         if sum(monthly_spends) == 0:
             continue
 
+        # Weight newer months higher via exponential decay (oldest row first, matching project_monthly_spend)
+        ages = np.arange(len(monthly_spends) - 1, -1, -1)
+        raw_weights = 0.5 ** (ages / SIMULATION_HALF_LIFE_MONTHS)
+        weights = raw_weights / raw_weights.sum()
+
         # Draw a (runs x 3) table of random past months, then sum across each 3-month row
-        sampled_months = rng.choice(monthly_spends, size=(runs, 3))
+        sampled_months = rng.choice(monthly_spends, size=(runs, 3), p=weights)
         simulated_totals += sampled_months.sum(axis=1)
 
     p10, p50, p90 = [
