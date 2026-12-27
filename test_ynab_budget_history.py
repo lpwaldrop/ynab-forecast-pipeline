@@ -6,8 +6,8 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
-from statistics import mean
 from types import SimpleNamespace
+import numpy as np
 import pytest
 import forecast
 import storage
@@ -24,6 +24,7 @@ from allocator import (
     update_spending_goal,
 )
 from forecast import (
+    SIMULATION_HALF_LIFE_MONTHS,
     audit_forecast_snapshots,
     avg_category_misses,
     backfill_forecast_snapshots,
@@ -163,6 +164,24 @@ def test_simulate_3m_spend_constant_and_spiky():
     assert simulate_3m_spend(spiky_rows, runs=500, seed=42) == total_summary
 
 
+def test_simulate_3m_spend_recency_decay():
+    # Oldest 12 months at $100, most recent 6 months at $300
+    # Unweighted 3m mean = $500.00; 6m half-life weights shift most mass to recent months
+    rows_by_category = {
+        ("Frequent", "Groceries"): make_rows([-100.0] * 12 + [-300.0] * 6, goal_cadence=1, goal_cadence_frequency=1)
+    }
+    monthly_spends = [abs(min(0, row["activity"])) for row in rows_by_category[("Frequent", "Groceries")]]
+    ages = np.arange(len(monthly_spends) - 1, -1, -1)
+    raw_weights = 0.5 ** (ages / SIMULATION_HALF_LIFE_MONTHS)
+    expected_3m_mean = 3 * float(np.average(monthly_spends, weights=raw_weights))
+    unweighted_3m_mean = 3 * float(np.mean(monthly_spends))
+
+    summary = simulate_3m_spend(rows_by_category, runs=2000, seed=42)
+    assert summary["mean"] > unweighted_3m_mean
+    assert abs(summary["mean"] - expected_3m_mean) / expected_3m_mean < 0.01
+    assert simulate_3m_spend(rows_by_category, runs=2000, seed=42) == summary
+
+
 def test_synthetic_budget_pipeline_end_to_end():
     # Self-contained synthetic 18-month budget (reproduces the README sample output)
     rng = random.Random(101)
@@ -203,11 +222,13 @@ def test_synthetic_budget_pipeline_end_to_end():
     assert total_3m == 9408.18
 
     total_summary = simulate_3m_spend(rows_by_category)
-    assert (total_summary["p10"], total_summary["p50"], total_summary["p90"]) == (8342.73, 9129.57, 10403.96)
-    expected_3m_mean = 3 * sum(
-        mean(abs(min(0, row["activity"])) for row in rows)
-        for rows in rows_by_category.values()
-    )
+    assert (total_summary["p10"], total_summary["p50"], total_summary["p90"]) == (8411.13, 9253.59, 10525.0)
+    expected_3m_mean = 0.0
+    for rows in rows_by_category.values():
+        monthly_spends = [abs(min(0, row["activity"])) for row in rows]
+        ages = np.arange(len(monthly_spends) - 1, -1, -1)
+        raw_weights = 0.5 ** (ages / SIMULATION_HALF_LIFE_MONTHS)
+        expected_3m_mean += 3 * float(np.average(monthly_spends, weights=raw_weights))
     assert abs(total_summary["mean"] - expected_3m_mean) / expected_3m_mean < 0.01
 
 
