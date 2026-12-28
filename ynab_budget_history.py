@@ -121,7 +121,7 @@ def main():
             current_categories, limit_by_key, income_gap = build_affordability_context(
                 rows_by_category, current_month_context, split_by_goal_cadence, recent_weight
             )
-            run_hub(current_categories, limit_by_key, income_gap)
+            run_hub(current_categories, limit_by_key, income_gap, SPENDING_GOAL_CATEGORIES)
             return
 
         existing_snapshots = load_forecast_snapshots()

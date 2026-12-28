@@ -909,14 +909,19 @@ def test_build_affordability_context(tmp_path, monkeypatch):
 
 def test_hub_routes():
     current_categories = [
-        {"category_group": "Frequent", "category_name": "Category A", "balance": 1800.0},
-        {"category_group": "Other Group", "category_name": "Category B", "balance": 500.0},
+        {"category_group": "Group A", "category_name": "Category A", "balance": 1800.0},
+        {"category_group": "Group A", "category_name": "Category B", "balance": 500.0},
     ]
     limit_by_key = {
-        ("Frequent", "Category A"): 1800.0,
-        ("Other Group", "Category B"): 500.0,
+        ("Group A", "Category A"): 1800.0,
+        ("Group A", "Category B"): 500.0,
     }
-    handler = make_hub_handler(current_categories, limit_by_key, income_gap=1000.0)
+    handler = make_hub_handler(
+        current_categories,
+        limit_by_key,
+        income_gap=1000.0,
+        spending_goal_categories=["Category A"],
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.daemon_threads = True
     port = server.server_address[1]
@@ -927,11 +932,12 @@ def test_hub_routes():
             assert response.status == 200
             assert "text/html" in response.headers["Content-Type"]
             body = response.read().decode("utf-8")
-            assert "Frequent / Category A" in body
-            assert "Other Group / Category B" not in body
+            assert ">Category A</option>" in body
+            assert "Group A / Category A" not in body
+            assert "Category B" not in body
 
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/check?group=Frequent&category=Category+A&amount=500"
+            f"http://127.0.0.1:{port}/check?group=Group+A&category=Category+A&amount=500"
         ) as response:
             assert response.status == 200
             data = json.loads(response.read().decode("utf-8"))
@@ -939,10 +945,10 @@ def test_hub_routes():
             assert data["category_remaining_after"] == 1300.0
 
         for path, expected_status in (
-            ("/check?group=Frequent&category=Missing&amount=500", 404),
-            ("/check?group=Other+Group&category=Category+B&amount=100", 404),
-            ("/check?group=Frequent&category=Category+A&amount=abc", 400),
-            ("/check?group=Frequent&category=Category+A&amount=-10", 400),
+            ("/check?group=Group+A&category=Missing&amount=500", 404),
+            ("/check?group=Group+A&category=Category+B&amount=100", 404),
+            ("/check?group=Group+A&category=Category+A&amount=abc", 400),
+            ("/check?group=Group+A&category=Category+A&amount=-10", 400),
             ("/unknown", 404),
         ):
             with pytest.raises(urllib.error.HTTPError) as exc_info:

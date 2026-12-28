@@ -64,8 +64,7 @@ python -m pytest --verbose                                 # Run all unit tests
 | `SIMULATION_RUNS` / `SIMULATION_SEED` / `SIMULATION_HALF_LIFE_MONTHS` | `forecast.py` | `10000` / `42` / `6.0` | Reproducible bootstrap Monte Carlo simulation settings (fixed `6.0m` exponential decay half-life; not auto-tuned) |
 | `LIVE_UPDATE_START_DATE` | `allocator.py` | `2027-01-01` | Earliest date live YNAB write calls are allowed by `can_apply_to_ynab()` |
 | `MONTHLY_GOAL_CADENCE` / `ANNUAL_GOAL_CADENCE` | `allocator.py` | `1` / `13` | YNAB cadence codes (`1/1` = monthly, `1/6` = semi-annual, `13/1` = annual) |
-| `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping", "Eating Out", "Groceries"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`) |
-| `HUB_CATEGORY_GROUPS` | `hub.py` | `["Frequent"]` | Category groups shown in the `--hub` dropdown and accepted by `/check` |
+| `SPENDING_GOAL_CATEGORIES` | `ynab_budget_history.py` | `["Shopping", "Eating Out", "Groceries"]` | Categories opted into dynamic spending-goal tracking (seeded from YNAB's live `goal_target`), shown in the `--hub` dropdown, and accepted by `/check` |
 | `OUTPUT_FOLDER` / `DB_FILENAME` | `storage.py` | `outputs/` / `ynab_forecast.db` | SQLite database location |
 | `DEFAULT_SPLIT_BY_GOAL_CADENCE` / `DEFAULT_RECENT_WEIGHT` | `storage.py` | `True` / `0.0` | Initial model settings seeded when `model_settings` is empty (and on backfill) |
 
@@ -128,6 +127,7 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 
 - **Income baseline:** Fetches the previous completed calendar year (`YYYY-01-01`–`YYYY-12-31`) via `TransactionsApi.get_transactions()`, keeps inflows categorized to `"Inflow: Ready to Assign"` whose payee (or parent payee for split subtransactions) is in `INCOME_PAYEES`, skips deleted entries and transfers, and divides by `12`.
 - **Opt-in scope:** Only opt in discretionary categories via `SPENDING_GOAL_CATEGORIES` — never auto-squeeze fixed bills, `DEBT` categories, medical expenses, or irregular repairs.
+- **Hub dropdown labels:** `--hub` shows `SPENDING_GOAL_CATEGORIES` by category name only (without the group prefix), while `/check` still keys lookups by `(category_group, category_name)` — avoid reusing the same category name across groups if you want distinct labels.
 - **Adaptive goal rule** (`floor = $0.00`, `ceiling = projected_monthly`, `1m` average window for `1/1`, `3m` for `1/6` and `13/1`):
 
 | Situation | Example (goal: `$400/mo`) | Next Month's Goal |
