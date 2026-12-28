@@ -9,7 +9,6 @@ from allocator import check_affordability
 
 DEFAULT_HUB_HOST = "127.0.0.1"
 DEFAULT_HUB_PORT = 4400
-HUB_CATEGORY_GROUPS = ["Frequent"]
 
 def build_hub_html(current_categories, income_gap):
     option_lines = []
@@ -20,7 +19,7 @@ def build_hub_html(current_categories, income_gap):
         escaped_name = html.escape(category_name, quote=True)
         option_lines.append(
             f'<option data-group="{escaped_group}" data-name="{escaped_name}">'
-            f"{escaped_group} / {escaped_name}"
+            f"{escaped_name}"
             f"</option>"
         )
     options_html = "".join(option_lines)
@@ -90,11 +89,11 @@ def build_hub_html(current_categories, income_gap):
         </html>
     """)
 
-def make_hub_handler(current_categories, limit_by_key, income_gap):
+def make_hub_handler(current_categories, limit_by_key, income_gap, spending_goal_categories):
     hub_categories = [
         category
         for category in current_categories
-        if category["category_group"] in HUB_CATEGORY_GROUPS
+        if category["category_name"] in spending_goal_categories
     ]
     categories_by_key = {
         (category["category_group"], category["category_name"]): category
@@ -158,8 +157,8 @@ def make_hub_handler(current_categories, limit_by_key, income_gap):
 
     return HubHandler
 
-def run_hub(current_categories, limit_by_key, income_gap):
-    handler = make_hub_handler(current_categories, limit_by_key, income_gap)
+def run_hub(current_categories, limit_by_key, income_gap, spending_goal_categories):
+    handler = make_hub_handler(current_categories, limit_by_key, income_gap, spending_goal_categories)
     url = f"http://{DEFAULT_HUB_HOST}:{DEFAULT_HUB_PORT}"
     server = ThreadingHTTPServer((DEFAULT_HUB_HOST, DEFAULT_HUB_PORT), handler)
     server.daemon_threads = True
