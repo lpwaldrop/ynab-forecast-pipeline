@@ -168,6 +168,7 @@ def main():
                 new_row = {
                     "category_group": cat["category_group"],
                     "category_name": cat["category_name"],
+                    "previous_goal": None,
                     "current_goal": seed_goal,
                     "updated_for_month": last_history_month,
                 }
@@ -176,16 +177,20 @@ def main():
                 continue
             goal = goals_by_key[key]
             if goal["updated_for_month"] == last_history_month:
-                continue
+                starting_goal = goal["previous_goal"]
+                if starting_goal is None:
+                    continue
+            else:
+                starting_goal = goal["current_goal"]
             category_rows = rows_by_category.get(key)
             if not category_rows:
                 continue
             window_months = 1 if is_monthly_goal(cat["goal_cadence"], cat["goal_cadence_frequency"]) else 3
             window_rows = category_rows[-window_months:]
             window_avg_spend = round(sum(row["activity"] * -1 for row in window_rows) / len(window_rows), 2)
-            ceiling = projected_by_key.get(key, goal["current_goal"])
+            ceiling = projected_by_key.get(key, starting_goal)
             new_goal, action = update_spending_goal(
-                goal["current_goal"],
+                starting_goal,
                 window_avg_spend,
                 baseline_income,
                 forecast_summary["projected_monthly"],
@@ -194,9 +199,14 @@ def main():
             )
             print(
                 f"  Goal ({cat['category_group']} / {cat['category_name']}): "
-                f"${goal['current_goal']:,.2f} -> ${new_goal:,.2f} [{action}, {len(window_rows)}m avg ${window_avg_spend:,.2f}/mo]"
+                f"${starting_goal:,.2f} -> ${new_goal:,.2f} [{action}, {len(window_rows)}m avg ${window_avg_spend:,.2f}/mo]"
             )
-            new_row = {**goal, "current_goal": new_goal, "updated_for_month": last_history_month}
+            new_row = {
+                **goal,
+                "previous_goal": starting_goal,
+                "current_goal": new_goal,
+                "updated_for_month": last_history_month,
+            }
             updated_goals.append(new_row)
             goals_by_key[key] = new_row
         if updated_goals:
