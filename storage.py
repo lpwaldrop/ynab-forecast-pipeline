@@ -54,6 +54,7 @@ def init_db(conn):
             CREATE TABLE IF NOT EXISTS spending_goals (
                 category_group TEXT NOT NULL,
                 category_name TEXT NOT NULL,
+                previous_goal REAL,
                 current_goal REAL NOT NULL,
                 updated_for_month TEXT NOT NULL,
                 PRIMARY KEY (category_group, category_name)

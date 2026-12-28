@@ -559,12 +559,14 @@ def test_spending_goals_round_trip(tmp_path, monkeypatch):
         {
             "category_group": "Frequent",
             "category_name": "Category A",
+            "previous_goal": None,
             "current_goal": 400.0,
             "updated_for_month": "2026-12",
         },
         {
             "category_group": "Non-Monthly",
             "category_name": "Category B",
+            "previous_goal": None,
             "current_goal": 200.0,
             "updated_for_month": "2026-12",
         },
@@ -573,7 +575,7 @@ def test_spending_goals_round_trip(tmp_path, monkeypatch):
     assert load_spending_goals() == first_batch
 
     # Updating one existing goal upserts on composite primary key (category_group, category_name)
-    updated_row = [{**first_batch[0], "current_goal": 390.0, "updated_for_month": "2027-01"}]
+    updated_row = [{**first_batch[0], "previous_goal": 400.0, "current_goal": 390.0, "updated_for_month": "2027-01"}]
     save_spending_goals(updated_row)
     assert load_spending_goals() == [updated_row[0], first_batch[1]]
 
@@ -876,6 +878,7 @@ def test_build_affordability_context(tmp_path, monkeypatch):
         {
             "category_group": "Frequent",
             "category_name": "Category A",
+            "previous_goal": None,
             "current_goal": 150.0,
             "updated_for_month": "2026-12",
         }

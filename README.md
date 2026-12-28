@@ -137,7 +137,7 @@ Running `python ynab_budget_history.py` executes these steps in order (stopping 
 | **Income >= Projected Spend** | Any spend | **Hold** *(already within income)* |
 
 - **Edge cases:**
-  - `spending_goals` updates only when `updated_for_month != last_history_month` (prevents double-updates on same-month re-runs).
+  - `spending_goals` recomputes same-month reruns (`updated_for_month == last_history_month`) from `previous_goal` (skipping only when `previous_goal` is `NULL`, e.g. during the seed month) so late-clearing transactions update cleanly without double-stepping; new months shift `current_goal` into `previous_goal`.
   - An empty `spending_goals` table is valid; the income gap still prints.
   - Categories with fewer than `window_months` closed rows average whichever rows exist.
   - `cap_forecasts_with_goals()` returns a capped copy (`min(projected_next_3m, 3 * current_goal)`) so `forecast_summary["categories"]` and `forecast_snapshots` stay truthful and saved cash stays in *Ready to Assign*.
@@ -177,7 +177,7 @@ All persistent state lives in a single built-in `sqlite3` database (`outputs/yna
 | --- | --- | --- |
 | `forecast_snapshots` | `last_history_month` | One closed-month summary row (`actual_monthly_spend`, 3-month forecast, and Monte Carlo `P10`/`P50`/`P90`/`mean`) for snapshot auditing |
 | `model_settings` | `updated_for_month` | Tracks `(split_by_goal_cadence, recent_weight)` change history over time (seeded on first run) |
-| `spending_goals` | `(category_group, category_name)` | Persisted dynamic spending goals (`current_goal`, `updated_for_month`) seeded from YNAB's live `goal_target` for opted-in categories |
+| `spending_goals` | `(category_group, category_name)` | Persisted dynamic spending goals (`previous_goal`, `current_goal`, `updated_for_month`) seeded from YNAB's live `goal_target` for opted-in categories |
 
 ### Handling Schema Changes
 
@@ -273,6 +273,7 @@ Automate the start-of-year target reset ahead of the January 2028 cycle (indepen
 - [ ] **Rolling 18m SQLite retention cutoff** *(Target: before May 2027)*: Prune `forecast_snapshots` and `model_settings` using the same `MONTHS_TO_FETCH` (`18`-month) cutoff (leaving `15` matured rolling 3m windows, always keeping at least the newest `model_settings` row if runs pause for 18+ months, and leaving `spending_goals` unpruned).
 - [ ] **Dead-field cleanup** *(Target: post-Jan 1 / anytime)*: Remove unused keys from `history_rows` in `ynab_client.py` (keep `month`, `category_group`, `category_name`, `activity`, `goal_cadence`, `goal_cadence_frequency`), and remove truly dead `"closest_method"` (`candidates` / `best_method`) and `"category_miss_improvement"` from `forecast.py` (keep `goal_type` in `current_month_context` for late-2027 `--reset-targets`, and keep `long_avg_projected` / `recent_avg_projected` used by the zero-category skip).
 - [ ] **Minor cleanup** *(Target: anytime)*: Optionally fold `pytest.ini` into `pyproject.toml`.
+- [ ] **Installable CLI & auto-updates (`pipx` from GitHub)** *(Target: post-Jan 1)*: Add `pyproject.toml` (folding in `pytest.ini`), move modules under `src/ynab_forecast/`, and move `ynab_forecast.db` to `%LOCALAPPDATA%\ynab-forecast\` so `pipx install` / `pipx upgrade` from GitHub (optionally tagged releases) replaces only code while leaving the DB and Credential Manager token untouched. Also work out the `--hub` run/update order so `forecast_snapshots`, `model_settings`, and `spending_goals` stay in sync across runs without enabling `--apply`.
 
 ---
 
